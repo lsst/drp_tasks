@@ -34,7 +34,6 @@ from typing import Any, ClassVar
 import esutil as eu
 import numpy as np
 import pyarrow as pa
-from metadetect.lsst.masking import apply_apodized_bright_masks_mbexp, apply_apodized_edge_masks_mbexp
 from metadetect.lsst.metacal_exposures import STEP as SHEAR_STEP
 from metadetect.lsst.metadetect import MetadetectTask
 from metadetect.lsst.util import extract_multiband_coadd_data
@@ -201,6 +200,10 @@ class MetadetectionShearConfig(PipelineTaskConfig, pipelineConnections=Metadetec
         super().setDefaults()
         self.metadetect.shear_bands = ["r", "i", "z"]
         self.metadetect.metacal.types = ["noshear", "1p", "1m", "2p", "2m"]
+        # pixelMargin has to be at least the size of the maximum mask radius
+        # produced by the active magnitude-to-radius relation. Derive it from
+        # that relation so the two cannot drift.
+        self.ref_loader.pixelMargin = int(self.metadetect.mag_radius_relation.active.max_radius_pixels)
 
     def validate(self):
         super().validate()
@@ -211,6 +214,14 @@ class MetadetectionShearConfig(PipelineTaskConfig, pipelineConnections=Metadetec
                 self.__class__.metadetect,
                 self,
                 "photometry_bands must be a list of bands that is a superset of metadetect.shear_bands",
+            )
+        max_radius_pixels = self.metadetect.mag_radius_relation.active.max_radius_pixels
+        if self.ref_loader.pixelMargin < max_radius_pixels:
+            raise FieldValidationError(
+                self.__class__.ref_loader,
+                self,
+                f"ref_loader.pixelMargin ({self.ref_loader.pixelMargin}) must be >= the active "
+                f"mag_radius_relation max_radius_pixels ({max_radius_pixels})",
             )
 
 
@@ -855,7 +866,7 @@ class MetadetectionShearTask(PipelineTask):
             self.log.debug("Processing cell %s %s", nx, ny)
 
             try:
-                res = self.process_cell(cell_coadds, cell_id=cell_id, border=border)
+                res = self.process_cell(cell_coadds, cell_id=cell_id, border=border, ref_cat=ref_cat)
             except Exception as e:
                 self.log.error("Failed to process cell %s %s: %s", nx, ny, e)
                 continue
@@ -896,6 +907,7 @@ class MetadetectionShearTask(PipelineTask):
         cell_coadds: Sequence[StitchedCoadd],
         cell_id: Index2D,
         border: int = 0,
+        ref_cat: SimpleCatalog | None = None,
     ) -> pa.Table:
         """Run metadetection on a single cell.
 
@@ -910,6 +922,10 @@ class MetadetectionShearTask(PipelineTask):
         border : `int`, optional
             If positive, detections whose centroids lie ``border`` pixels away
             from the edges of the cells will be excluded.
+        ref_cat : `lsst.afw.table.SimpleCatalog`, optional
+            Reference catalog used to mask bright objects. Apodization (edge
+            and, when ``ref_cat`` is provided, bright-object masking) is
+            applied inside ``metadetect.run``.
 
         Returns
         -------
@@ -919,20 +935,9 @@ class MetadetectionShearTask(PipelineTask):
         """
 
         coadd_data = self._cell_to_coadd_data(cell_coadds)
-        # TODO get bright star etc. info as input
-        bright_info = []
 
-        apply_apodized_edge_masks_mbexp(**coadd_data)
-
-        if len(bright_info) > 0:
-            apply_apodized_bright_masks_mbexp(bright_info=bright_info, **coadd_data)
-
-        mask_frac = _get_mask_frac(
-            coadd_data["mfrac_mbexp"],
-            trim_pixels=0,
-        )
-
-        res = self.metadetect.run(rng=self.rng, border=border, **coadd_data)
+        res = self.metadetect.run(rng=self.rng, border=border, ref_cat=ref_cat, **coadd_data)
+        mask_frac = res.pop("mask_frac", None)
         diagnostics = res.pop("_diagnostics", None)
         self.log.debug("Diagnostics: %s", diagnostics)
 
@@ -1149,21 +1154,3 @@ def _make_comb_data(
         output = []
 
     return output
-
-
-def _get_mask_frac(mfrac_mbexp, trim_pixels=0):
-    """
-    get the average mask frac for each band and then return the max of those
-    """
-
-    mask_fracs = []
-    for mfrac_exp in mfrac_mbexp:
-        mfrac = mfrac_exp.image.array
-        dim = mfrac.shape[0]
-        mfrac = mfrac[
-            trim_pixels : dim - trim_pixels - 1,
-            trim_pixels : dim - trim_pixels - 1,
-        ]
-        mask_fracs.append(mfrac.mean())
-
-    return max(mask_fracs)
