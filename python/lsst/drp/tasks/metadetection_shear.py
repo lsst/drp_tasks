@@ -893,6 +893,7 @@ class MetadetectionShearTask(PipelineTask):
         cell_coadds: Sequence[StitchedCoadd],
         cell_id: Index2D,
         border: int = 0,
+        bright_info: Mapping[str, np.ndarray] | None = None,
     ) -> pa.Table:
         """Run metadetection on a single cell.
 
@@ -907,6 +908,9 @@ class MetadetectionShearTask(PipelineTask):
         border : `int`, optional
             If positive, detections whose centroids lie ``border`` pixels away
             from the edges of the cells will be excluded.
+        bright_info: `~collections.abc.Mapping` [ `str`, `numpy.ndarray` ] | `None`
+            Bright object information for apodization. It contains "ra", "dec"
+            (in degrees) and "radius_pixels" as keys.
 
         Returns
         -------
@@ -916,12 +920,10 @@ class MetadetectionShearTask(PipelineTask):
         """
 
         coadd_data = self._cell_to_coadd_data(cell_coadds)
-        # TODO get bright star etc. info as input
-        bright_info = []
 
         apply_apodized_edge_masks_mbexp(**coadd_data)
 
-        if len(bright_info) > 0:
+        if bright_info:
             apply_apodized_bright_masks_mbexp(bright_info=bright_info, **coadd_data)
 
         mask_frac = _get_mask_frac(
