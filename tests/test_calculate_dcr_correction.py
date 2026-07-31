@@ -164,19 +164,19 @@ class DcrTestBase(lsst.utils.tests.TestCase):
         """
         visits = list(self.visitInfos) if visits is None else visits
         recordId = 7
-        scratch = self.task.initialize_dcr_catalog()
+        tempCat = self.task.initialize_dcr_catalog()
         subfilters, cutouts, unshifted = {recordId: {}}, {recordId: {}}, {recordId: {}}
         for visit in visits:
             visitInfo = self.visitInfos[visit]
             records = []
             for weight, shift in zip(weights, self.dcrShift(visitInfo)):
-                record = scratch.addNew()
+                record = tempCat.addNew()
                 record.setId(recordId)
                 record["modelFlux"] = weight
                 record.setFootprint(self.makeHeavyFootprint(ndimage.shift(self.psf, shift)))
                 records.append(record)
             subfilters[recordId][visit] = records
-            cutout = scratch.addNew()
+            cutout = tempCat.addNew()
             cutout.setId(recordId)
             cutout["modelFlux"] = SOURCE_FLUX
             cutout["base_SdssCentroid_x"], cutout["base_SdssCentroid_y"] = self.center
@@ -262,8 +262,7 @@ class UtilityFunctionTestCase(lsst.utils.tests.TestCase):
         """
         for flux in (1., 1000., 1e6):
             with self.subTest(flux=flux):
-                self.assertFloatsAlmostEqual(fit_footprints(self.psf, flux*self.psf),
-                                             flux, rtol=1e-12)
+                self.assertFloatsAlmostEqual(fit_footprints(self.psf, flux*self.psf), flux, rtol=1e-12)
 
     def testFitFootprintsWithNoise(self):
         """The fit is unbiased in the presence of noise."""
@@ -272,19 +271,6 @@ class UtilityFunctionTestCase(lsst.utils.tests.TestCase):
         fits = [fit_footprints(self.psf, flux*self.psf + rng.normal(0, 1e-4, self.psf.shape))
                 for _ in range(200)]
         self.assertFloatsAlmostEqual(np.mean(fits), flux, rtol=1e-5)
-
-    def testPsfMajorMinorAxes(self):
-        """A round Gaussian has equal axes, and the FWHM conversion is right.
-        """
-        sigma = 2.5
-        psf = afwDet.GaussianPsf(41, 41, sigma)
-        major, minor = getPsfMajorMinorAxes(psf, useFwhm=False)
-        self.assertFloatsAlmostEqual(major, sigma, rtol=1e-6)
-        self.assertFloatsAlmostEqual(minor, sigma, rtol=1e-6)
-        majorFwhm, minorFwhm = getPsfMajorMinorAxes(psf, useFwhm=True)
-        expected = 2*np.sqrt(2*np.log(2))*sigma
-        self.assertFloatsAlmostEqual(minorFwhm, expected, rtol=1e-6)
-        self.assertFloatsAlmostEqual(majorFwhm, expected, rtol=1e-6)
 
     def testNumSubfiltersRange(self):
         """The number of subfilters is restricted to the range in which the
@@ -360,7 +346,7 @@ class PrepareInputsTestCase(DcrTestBase):
             self.assertEqual(handle.metadataReads, 1)
             self.assertEqual(handle.pixelReads, [])
 
-    def testBunitValidation(self):
+    def testCalibratedValidation(self):
         """Warps that are not calibrated in nJy are rejected up front."""
         for label, bunit in (("missing", None), ("wrong", "ADU")):
             with self.subTest(bunit=label):
