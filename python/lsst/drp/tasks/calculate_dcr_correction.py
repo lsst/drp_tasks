@@ -897,7 +897,7 @@ def stack_dcr_footprints(dcrFootprints, cutouts, unshifted, weightLookup):
 
 
 def getPsfMajorMinorAxes(psf, position=None, useFwhm=False):
-    sigmaToFwhm = 2*np.log(2*np.sqrt(2))
+    sigmaToFwhm = 2*np.sqrt(2*np.log(2))
     if position is None:
         position = psf.getAveragePosition()
     shape = psf.computeShape(position)
