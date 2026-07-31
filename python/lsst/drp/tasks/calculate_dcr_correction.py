@@ -108,10 +108,13 @@ class CalculateDcrCorrectionConnections(
 
 class CalculateDcrCorrectionConfig(pipeBase.PipelineTaskConfig,
                                    pipelineConnections=CalculateDcrCorrectionConnections):
-    dcrNumSubfilters = pexConfig.Field(
+    dcrNumSubfilters = pexConfig.RangeField(
         dtype=int,
         doc="Number of sub-filters to forward model chromatic effects to fit the supplied exposures.",
         default=3,
+        min=2,
+        max=6,
+        inclusiveMax=True,
     )
     minimumSNR = pexConfig.Field(
         doc="Minimum signal to noise of sources in the reference catalog to model.",
