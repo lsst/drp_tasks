@@ -402,6 +402,18 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
                                 )
         boxSize = geom.Extent2I(self.config.footprintSize, self.config.footprintSize)
         psf_bbox = geom.Box2I.makeCenteredBox(center=psf.getAveragePosition(), size=boxSize)
+        # `create_psf_image_in_bbox` clips the PSF to the box it is given, so
+        # a PSF stamp larger than `footprintSize` loses its wings. This is
+        # checked here, once per visit, because this is the only place the PSF
+        # of the warp is used: the Gaussian approximation is built with
+        # `footprintSize` dimensions and so can never be too large.
+        psf_stamp_bbox = psf.computeImageBBox(psf.getAveragePosition())
+        if not psf_bbox.contains(psf_stamp_bbox):
+            self.log.warning("The PSF of this visit is %d x %d pixels, which does not fit in the"
+                             " footprintSize of %d; the wings of the PSF will be truncated when it is"
+                             " compared with the DCR model.",
+                             psf_stamp_bbox.getWidth(), psf_stamp_bbox.getHeight(),
+                             self.config.footprintSize)
         psf_img = self.create_psf_image_in_bbox(psf, psf_bbox, psf_pos[0], psf_pos[1]).array
         fit_img = np.zeros_like(psf_img)
         for subfilter, shift in enumerate(dcrShift):
