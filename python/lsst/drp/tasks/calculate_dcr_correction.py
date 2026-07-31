@@ -822,12 +822,30 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
 
 
 def fit_footprints(model, image):
-    model_flat = model.ravel()
-    image_flat = image.ravel()
-    cov = np.cov(image_flat*model_flat, model_flat*model_flat)[0, 1]
-    varM = np.var(model**2)
-    scale = cov / varM
-    return scale
+    """Fit the amplitude of a model to an image.
+
+    This is the slope of a linear fit of ``image*model`` against ``model**2``.
+
+    Parameters
+    ----------
+    model : `numpy.ndarray`
+        Model of the source, typically an image of the PSF.
+    image : `numpy.ndarray`
+        Image of the source, on the same pixel grid as ``model``.
+
+    Returns
+    -------
+    scale : `float`
+        Amplitude of ``model`` that best fits ``image``.
+    """
+    # Note that the numerator and the denominator must be normalized the same
+    # way, so both sums are written out rather than using `np.cov` and
+    # `np.var`, whose default degrees of freedom differ.
+    x = image.ravel()*model.ravel()
+    y = model.ravel()**2
+    xCentered = x - np.mean(x)
+    yCentered = y - np.mean(y)
+    return np.sum(xCentered*yCentered)/np.sum(yCentered*yCentered)
 
 
 def stack_dcr_footprints(dcrFootprints, cutouts, unshifted, weightLookup):
