@@ -34,6 +34,7 @@ from typing import Any, ClassVar
 import esutil as eu
 import numpy as np
 import pyarrow as pa
+from metadetect.lsst.mag_radius import mag_radius_registry
 from metadetect.lsst.metacal_exposures import STEP as SHEAR_STEP
 from metadetect.lsst.metadetect import MetadetectTask
 from metadetect.lsst.util import extract_multiband_coadd_data
@@ -203,7 +204,7 @@ class MetadetectionShearConfig(PipelineTaskConfig, pipelineConnections=Metadetec
         # pixelMargin has to be at least the size of the maximum mask radius
         # produced by the active magnitude-to-radius relation. Derive it from
         # that relation so the two cannot drift.
-        self.ref_loader.pixelMargin = int(self.metadetect.mag_radius_relation.target.max_radius_pixels)
+        self.ref_loader.pixelMargin = int(self.metadetect.mag_radius_relation.active.max_radius_pixels)
 
     def validate(self):
         super().validate()
@@ -215,7 +216,7 @@ class MetadetectionShearConfig(PipelineTaskConfig, pipelineConnections=Metadetec
                 self,
                 "photometry_bands must be a list of bands that is a superset of metadetect.shear_bands",
             )
-        max_radius_pixels = self.metadetect.mag_radius_relation.target.max_radius_pixels
+        max_radius_pixels = self.metadetect.mag_radius_relation.active.max_radius_pixels
         if self.ref_loader.pixelMargin < max_radius_pixels:
             raise FieldValidationError(
                 self.__class__.ref_loader,
