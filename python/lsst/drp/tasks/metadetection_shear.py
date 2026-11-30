@@ -172,7 +172,7 @@ class MetadetectionShearConfig(PipelineTaskConfig, pipelineConnections=Metadetec
 
     do_mask_bright_objects = Field[bool](
         doc="Mask bright objects in coadds?",
-        default=False,
+        default=True,
     )
 
     ref_loader = ConfigField(
