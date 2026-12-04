@@ -34,7 +34,6 @@ from typing import Any, ClassVar
 import esutil as eu
 import numpy as np
 import pyarrow as pa
-from metadetect.lsst.mag_radius import mag_radius_registry
 from metadetect.lsst.metacal_exposures import STEP as SHEAR_STEP
 from metadetect.lsst.metadetect import MetadetectTask
 from metadetect.lsst.util import extract_multiband_coadd_data
