@@ -156,6 +156,9 @@ class SingleFrameDetectAndMeasureConfig(
         # Re-estimate the background
         self.detection.reEstimateBackground = True
         self.detection.doTempLocalBackground = False
+        # Raise an AlgorithError when excluded masks cover nearly the whole
+        # image, leaving too few pixels for background estimation.
+        self.detection.background.minUnmaskedFraction = 0.01
 
         self.measurement.plugins = [
             "base_SdssShape",
@@ -268,8 +271,17 @@ class SingleFrameDetectAndMeasureTask(pipeBase.PipelineTask):
             )
         except pipeBase.AlgorithmError as e:
             error = pipeBase.AnnotatedPartialOutputsError.annotate(
-                e, self, result.sources_footprints, log=self.log
+                e, self, result.output_exposure, result.sources_footprints, log=self.log
             )
+            if self.config.image_type == "future" and result.output_exposure is not None:
+                # Writing a partial-outputs image as an `lsst.images` type is
+                # unsupported. `put` skips an output that is `None`, so the
+                # other partial outputs are still written. TODO[DM-56192]
+                self.log.warning(
+                    "Cannot write a partial-outputs image in 'future' mode, so the image will not be "
+                    "written; the other partial outputs still will be."
+                )
+                result.output_exposure = None
             butlerQC.put(result, outputRefs)
             raise error from e
 
@@ -367,6 +379,12 @@ class SingleFrameDetectAndMeasureTask(pipeBase.PipelineTask):
                 ``exposure``. The fit is not subtracted from
                 ``output_exposure``.
                 (`lsst.afw.math.BackgroundList`)
+
+        Raises
+        ------
+        lsst.pipe.base.AlgorithmError
+            Raised if detection or measurement fail due to a known algorithmic
+            limitation.
         """
         if exposure.apCorrMap is None:
             raise pipeBase.NoWorkFound("Exposure is missing an aperture correction map.")
@@ -380,16 +398,24 @@ class SingleFrameDetectAndMeasureTask(pipeBase.PipelineTask):
         table = afwTable.SourceTable.make(self.schema, id_generator.make_table_id_factory())
 
         # Detection subtracts its background fit from the image in place, so
-        # detect and measure on a copy to lmake sure the image and variance
+        # detect and measure on a copy to make sure the image and variance
         # remain identical.
         output_exposure = exposure
         exposure = exposure.clone()
 
-        detections = self.detection.run(
-            table=table,
-            exposure=exposure,
-            background=input_background,
-        )
+        try:
+            detections = self.detection.run(
+                table=table,
+                exposure=exposure,
+                background=input_background,
+            )
+        except pipeBase.AlgorithmError:
+            # Partial outputs: the unmodified image, with the detections that
+            # made detection fail.
+            self._replace_mask(output_exposure, exposure.mask, maskplane="DETECTED")
+            result.output_exposure = output_exposure
+            result.background = input_background
+            raise
         sources = detections.sources
         result.background = detections.background
 
@@ -413,9 +439,24 @@ class SingleFrameDetectAndMeasureTask(pipeBase.PipelineTask):
         result.sources_footprints = sources
         result.sources = sources.asAstropy()
 
-        detected = output_exposure.mask.getPlaneBitMask("DETECTED")
-        output_exposure.mask.array &= ~detected
-        output_exposure.mask.array |= exposure.mask.array & detected
+        self._replace_mask(output_exposure, exposure.mask, maskplane="DETECTED")
         result.output_exposure = output_exposure
 
         return result
+
+    @staticmethod
+    def _replace_mask(exposure, mask, maskplane):
+        """Replace the specified mask plane of an exposure.
+
+        Parameters
+        ----------
+        exposure : `lsst.afw.image.Exposure`
+            Exposure to modify in place.
+        mask : `lsst.afw.image.Mask`
+            Mask to copy the specified plane from.
+        maskplane : string
+            Name of the mask plane to replace.
+        """
+        detected = exposure.mask.getPlaneBitMask(maskplane)
+        exposure.mask.array &= ~detected
+        exposure.mask.array |= mask.array & detected
