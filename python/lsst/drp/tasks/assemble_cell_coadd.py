@@ -1017,6 +1017,9 @@ class AssembleCellCoaddTask(PipelineTask):
             for n in range(self.config.num_noise_realizations):
                 noise_stacker_gc_list[n][cellInfo.index].fill_stacked_masked_image(cell_noise_images[n])
             psf_stacker_gc[cellInfo.index].fill_stacked_masked_image(psf_masked_image)
+            psf_masked_image.setXY0(
+                geom.Point2I(-(self.config.psf_dimensions // 2), -(self.config.psf_dimensions // 2))
+            )
 
             if ap_corr_stacker_gc[cellInfo.index].ap_corr_names:
                 ap_corr_map = ap_corr_stacker_gc[cellInfo.index].final_ap_corr_map
