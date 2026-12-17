@@ -757,6 +757,11 @@ class AssembleCellCoaddTask(PipelineTask):
                     weights[detector] = weight
 
             noise_warps = [ref.get(parameters={"bbox": skyInfo.bbox}) for ref in warp_input.noise_warps]
+            for noise_warp in noise_warps:
+                # Make the noise warp masks match the (fully pre-processed)
+                # science warp mask, so they respect the artifact mask and any
+                # removed/added mask planes identically.
+                noise_warp.mask.array = warp.mask.array
 
             # Create an image where each pixel value corresponds to the
             # detector ID that pixel comes from.
@@ -1037,9 +1042,13 @@ class AssembleCellCoaddTask(PipelineTask):
                     varArray[:] = np.where(varArray > 0, varArray, np.inf)
 
             afwImage.Mask.addMaskPlane("INEXACT_PSF")
-            cell_masked_image.mask.array[
-                (cell_masked_image.mask.array & rejected) > 0
-            ] |= cell_masked_image.mask.getPlaneBitMask("INEXACT_PSF")
+            inexact_psf_cuts = cell_masked_image.mask.array & rejected > 0
+            inexact_psf_bit = cell_masked_image.mask.getPlaneBitMask("INEXACT_PSF")
+            cell_masked_image.mask.array[inexact_psf_cuts] |= inexact_psf_bit
+            # Mirror the INEXACT_PSF flags onto the noise realizations so that
+            # their masks continue to match the science image's mask.
+            for cell_noise_image in cell_noise_images:
+                cell_noise_image.mask.array[inexact_psf_cuts] |= inexact_psf_bit
 
             if self.config.do_input_map:
                 self.input_mapper.build_cell_input_map(cellInfo)
