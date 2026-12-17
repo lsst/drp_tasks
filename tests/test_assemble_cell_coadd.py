@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import unittest
 import warnings
+from itertools import pairwise
 from typing import TYPE_CHECKING, Iterable
 
 import galsim
@@ -346,6 +347,9 @@ class AssembleCellCoaddTestCase(lsst.utils.tests.TestCase):
         bad_mask_planes = config.bad_mask_planes
         rng = np.random.Generator(np.random.MT19937(99))
 
+        positive_sentinel_value = 1.5
+        negative_sentinel_value = -999.0
+
         artifact_mask_ref_list = [
             pipeBase.InMemoryDatasetHandle(
                 makeMockArtifactMask(handle.get(), bad_mask_planes, rng),
@@ -360,7 +364,7 @@ class AssembleCellCoaddTestCase(lsst.utils.tests.TestCase):
             artifact_mask = artifact_mask.get()
             is_bad = (artifact_mask.array & artifact_mask.getPlaneBitMask(list(bad_mask_planes))) != 0
             noise = noise_handle.get()
-            noise.image.array[:, :] = np.where(is_bad, -999.0, 1.5)
+            noise.image.array[:, :] = np.where(is_bad, negative_sentinel_value, positive_sentinel_value)
             noise_ref_list.append(
                 pipeBase.InMemoryDatasetHandle(
                     noise, storageClass="ExposureF", copy=True, dataId=noise_handle.dataId
@@ -392,11 +396,11 @@ class AssembleCellCoaddTestCase(lsst.utils.tests.TestCase):
                 )
                 self.assertTrue(
                     np.any((noise_a.image.array < 0) & (noise_b.image.array > 0)),
-                    f"Noise realizations {i} and {i+1} do not have negative sentinel values in different locations",
+                    f"Noise realizations {i} and {i+1} do not have negative values in different places",
                 )
                 self.assertTrue(
                     np.any((noise_a.image.array > 0) & (noise_b.image.array < 0)),
-                    f"Noise realizations {i+1} and {i} do not have negative sentinel values in different locations",
+                    f"Noise realizations {i+1} and {i} do not have negative values in different places",
                 )
 
         self.runTask(
@@ -413,6 +417,7 @@ class AssembleCellCoaddTestCase(lsst.utils.tests.TestCase):
                     np.any(noise_image < 0),
                     "Negative sentinel value leaked past the mask into the noise coadd.",
                 )
+                np.testing.assert_array_equal(noise_image, positive_sentinel_value)
 
     def test_noise_coaddition_matches_image(self):
         """Replacing each warp's image plane with its noise realization should
