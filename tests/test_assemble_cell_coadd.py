@@ -53,10 +53,70 @@ __all__ = (
 )
 
 
+# Mask planes that `AssembleCellCoaddTask` adds to each warp before applying
+# the artifact mask. A mock artifact mask must share the warp's mask plane
+# dictionary (including these) for the task's consistency assert to pass.
+ARTIFACT_MASK_PLANES = ("CLIPPED", "REJECTED", "SENSOR_EDGE", "INEXACT_PSF")
+
+# Number of pixels to randomly flag for each bad mask plane in a mock
+# artifact mask.
+NUM_ARTIFACT_PIXELS = 20
+
+
+def makeMockArtifactMask(exposure, bad_mask_planes, rng, dense_plane=None):
+    """Generate a mock artifact mask for a warp.
+
+    The mask is seeded from the warp's own mask so that the mask plane
+    dictionaries agree, and then a small, random set of pixels is flagged with
+    each of the ``bad_mask_planes`` to emulate the artifact flags that
+    `~lsst.pipe.tasks.CompareWarpTask` would otherwise produce.
+
+    Parameters
+    ----------
+    exposure : `lsst.afw.image.ExposureF`
+        The warp whose mask seeds the artifact mask.
+    bad_mask_planes : `Iterable` [`str`]
+        The mask planes to randomly flag in the artifact mask.
+    rng : `numpy.random.Generator`
+        Random number generator used to choose the flagged pixels.
+    dense_plane : `str`, optional
+        If provided, flag a contiguous central block of the mask with this
+        mask plane. Flagging the same block in every warp lets the plane
+        exceed the mask propagation threshold and appear on the coadd, which
+        in turn exercises the ``INEXACT_PSF`` propagation to the noise images.
+
+    Returns
+    -------
+    artifact_mask : `lsst.afw.image.Mask`
+        The mock artifact mask.
+    """
+    artifact_mask = exposure.mask.clone()
+    for plane in ARTIFACT_MASK_PLANES:
+        artifact_mask.addMaskPlane(plane)
+
+    ny, nx = artifact_mask.array.shape
+    for plane in bad_mask_planes:
+        bit = artifact_mask.getPlaneBitMask(plane)
+        rows = rng.integers(0, ny, size=NUM_ARTIFACT_PIXELS)
+        cols = rng.integers(0, nx, size=NUM_ARTIFACT_PIXELS)
+        artifact_mask.array[rows, cols] |= bit
+
+    if dense_plane is not None:
+        artifact_mask.array[ny // 4 : 3 * ny // 4, nx // 4 : 3 * nx // 4] |= artifact_mask.getPlaneBitMask(
+            dense_plane
+        )
+
+    return artifact_mask
+
+
 class MockAssembleCellCoaddConfig(AssembleCellCoaddConfig):
     def setDefaults(self):
         super().setDefaults()
-        self.require_artifact_mask = False
+        self.require_artifact_mask = True
+        # Produce a noise realization so the noise-handling code paths (which
+        # copy the artifact mask onto the noise warps and keep the noise masks
+        # in sync with the science mask) are exercised by the tests.
+        self.num_noise_realizations = 1
 
 
 class MockAssembleCellCoaddTask(AssembleCellCoaddTask):
@@ -75,6 +135,7 @@ class MockAssembleCellCoaddTask(AssembleCellCoaddTask):
         warpRefList,
         maskedFractionRefList,
         noise0RefList,
+        artifactMaskRefList,
         visitSummaryList=None,
     ):
         """Modified interface for testing coaddition algorithms without a
@@ -104,15 +165,17 @@ class MockAssembleCellCoaddTask(AssembleCellCoaddTask):
         )
 
         inputs = {}
-        for warpInput, maskedFractionInput, noise0Input in zip(
+        for warpInput, maskedFractionInput, noise0Input, artifactMaskInput in zip(
             warpRefList,
             maskedFractionRefList,
             noise0RefList,
+            artifactMaskRefList,
         ):
             inputs[warpInput.dataId] = WarpInputs(
                 warp=warpInput,
                 masked_fraction=maskedFractionInput,
                 noise_warps=[noise0Input],
+                artifact_mask=artifactMaskInput,
             )
 
         retStruct = self.run(
@@ -138,10 +201,12 @@ class AssembleCellCoaddTestCase(lsst.utils.tests.TestCase):
         patch = 42
         tract = 0
         testData = MockCoaddTestData(fluxRange=1e4)
+        bad_mask_planes = MockAssembleCellCoaddConfig().bad_mask_planes
         exposures = {}
         matchedExposures = {}
         masked_fraction_images = {}
         noise0_masked_images = {}
+        artifact_masks = {}
         for expId in range(100, 110):
             exposures[expId], matchedExposures[expId] = testData.makeTestImage(expId)
             masked_fraction_images[expId] = afwImage.ImageF(bbox=exposures[expId].getBBox())
@@ -150,10 +215,14 @@ class AssembleCellCoaddTestCase(lsst.utils.tests.TestCase):
             noise0_masked_images[expId].image.array[:, :] = rng.normal(
                 0, 1, noise0_masked_images[expId].image.array.shape
             ) * (exposures[expId].variance.array**0.5)
+            artifact_masks[expId] = makeMockArtifactMask(exposures[expId], bad_mask_planes, rng)
 
         cls.handleList = testData.makeDataRefList(exposures, patch=patch, tract=tract)
         cls.maskedFractionRefList = testData.makeDataRefList(masked_fraction_images, patch=patch, tract=tract)
         cls.noise0RefList = testData.makeDataRefList(noise0_masked_images, patch=patch, tract=tract)
+        cls.artifactMaskRefList = testData.makeDataRefList(
+            artifact_masks, patch=patch, tract=tract, storageClass="Mask"
+        )
         cls.visitSummaryList = [
             testData.makeVisitSummaryTableHandle(warpHandle) for warpHandle in cls.handleList
         ]
@@ -165,6 +234,7 @@ class AssembleCellCoaddTestCase(lsst.utils.tests.TestCase):
         warpRefList=None,
         maskedFractionRefList=None,
         noise0RefList=None,
+        artifactMaskRefList=None,
         visitSummaryList=None,
     ) -> None:
         if config is None:
@@ -177,6 +247,8 @@ class AssembleCellCoaddTestCase(lsst.utils.tests.TestCase):
             maskedFractionRefList = self.maskedFractionRefList
         if noise0RefList is None:
             noise0RefList = self.noise0RefList
+        if artifactMaskRefList is None:
+            artifactMaskRefList = self.artifactMaskRefList
         if visitSummaryList is None:
             visitSummaryList = self.visitSummaryList
 
@@ -185,6 +257,7 @@ class AssembleCellCoaddTestCase(lsst.utils.tests.TestCase):
             warpRefList=warpRefList,
             maskedFractionRefList=maskedFractionRefList,
             noise0RefList=noise0RefList,
+            artifactMaskRefList=artifactMaskRefList,
             visitSummaryList=visitSummaryList,
         )
 
@@ -274,7 +347,13 @@ class AssembleCellCoaddTestCase(lsst.utils.tests.TestCase):
         when no input exposures are provided."""
         self.result = None  # so tearDown has something.
         with self.assertRaises(pipeBase.NoWorkFound, msg="No cells could be populated for the cell coadd."):
-            self.runTask(warpRefList=[], maskedFractionRefList=[], noise0RefList=[], visitSummaryList=[])
+            self.runTask(
+                warpRefList=[],
+                maskedFractionRefList=[],
+                noise0RefList=[],
+                artifactMaskRefList=[],
+                visitSummaryList=[],
+            )
 
     def test_assemble_without_visitSummary(self):
         """Test that AssembleCellCoaddTask calculates detector weights and
