@@ -27,7 +27,6 @@ import warnings
 from itertools import pairwise
 from typing import TYPE_CHECKING, Iterable
 
-import galsim
 import hpgeom as hpg
 import numpy as np
 from assemble_coadd_test_utils import MockCoaddTestData, makeMockSkyInfo
@@ -557,12 +556,13 @@ class AssembleCellCoaddTestCase(lsst.utils.tests.TestCase):
         self.runTask()
         for cellId, singleCellCoadd in self.result.multipleCellCoadd.cells.items():
             with self.subTest(x=repr(cellId.x), y=repr(cellId.y)):
-                shape = galsim.hsm.FindAdaptiveMom(galsim.Image(singleCellCoadd.psf_image.array))
+                gx, gy = singleCellCoadd.psf_image.getBBox().grid(dtype=float)
+                m0 = np.sum(singleCellCoadd.psf_image.array)
                 self.assertFloatsAlmostEqual(
-                    shape.moments_centroid.x, round(shape.moments_centroid.x), rtol=None, atol=0.01
+                    np.sum(gx * singleCellCoadd.psf_image.array) / m0, 0.0, rtol=None, atol=0.01
                 )
                 self.assertFloatsAlmostEqual(
-                    shape.moments_centroid.y, round(shape.moments_centroid.y), rtol=None, atol=0.01
+                    np.sum(gy * singleCellCoadd.psf_image.array) / m0, 0.0, rtol=None, atol=0.01
                 )
 
 
