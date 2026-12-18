@@ -488,7 +488,7 @@ class MockCoaddTestData:
         return handle
 
     @staticmethod
-    def makeDataRefList(exposures, tract=0, patch=42):
+    def makeDataRefList(exposures, tract=0, patch=42, storageClass="ExposureF"):
         """Make data references from the simulated exposures that can be
         retrieved using the Gen 3 Butler API.
 
@@ -500,6 +500,8 @@ class MockCoaddTestData:
             Unique identifier for a tract of a skyMap.
         patch : `int`, optional
             Unique identifier for a subdivision of a tract.
+        storageClass : `str`, optional
+            The storage class of the datasets being wrapped.
 
         Returns
         -------
@@ -516,7 +518,7 @@ class MockCoaddTestData:
             exposure = exposures[expId]
             dataRef = pipeBase.InMemoryDatasetHandle(
                 exposure,
-                storageClass="ExposureF",
+                storageClass=storageClass,
                 copy=True,
                 dataId=generate_data_id(
                     tract=tract,
