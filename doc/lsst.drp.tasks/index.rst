@@ -29,6 +29,7 @@ Pipeline tasks
 
 .. lsst-pipelinetasks::
    :root: lsst.drp.tasks
+   :toctree: tasks
 
 .. _lsst.drp.tasks-contributing:
 

@@ -20,6 +20,17 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
+__all__ = [
+    "AssembleChi2CoaddConfig",
+    "AssembleChi2CoaddConnections",
+    "AssembleChi2CoaddTask",
+    "DetectChi2SourcesConfig",
+    "DetectChi2SourcesConnections",
+    "DetectChi2SourcesTask",
+    "calculateKernelSize",
+    "convolveImage",
+]
+
 import logging
 
 import numpy as np
@@ -137,15 +148,20 @@ class AssembleChi2CoaddConfig(pipeBase.PipelineTaskConfig, pipelineConnections=A
 class AssembleChi2CoaddTask(pipeBase.PipelineTask):
     """Assemble a chi^2 coadd from a collection of multi-band coadds
 
+    Notes
+    -----
+    The chi^2 coadd is described by [1]_. See [2]_, [3]_, and [4]_ for
+    coaddition in general.
+
     References
     ----------
     .. [1] Szalay, A. S., Connolly, A. J., and Szokoly, G. P., “Simultaneous
-    Multicolor Detection of Faint Galaxies in the Hubble Deep Field”,
-    The Astronomical Journal, vol. 117, no. 1, pp. 68–74,
-    1999. doi:10.1086/300689.
+       Multicolor Detection of Faint Galaxies in the Hubble Deep Field”,
+       The Astronomical Journal, vol. 117, no. 1, pp. 68–74,
+       1999. doi:10.1086/300689.
 
     .. [2] Kaiser 2001 whitepaper,
-    http://pan-starrs.ifa.hawaii.edu/project/people/kaiser/imageprocessing/im%2B%2B.pdf  # noqa: E501, W505
+       http://pan-starrs.ifa.hawaii.edu/project/people/kaiser/imageprocessing/im%2B%2B.pdf  # noqa: E501, W505
 
     .. [3] https://dmtn-015.lsst.io/
 
@@ -313,6 +329,7 @@ class DetectChi2SourcesTask(pipeBase.PipelineTask):
         -------
         result : `lsst.pipe.base.Struct`
             Results as a struct with attributes:
+
             ``outputSources``
                 Catalog of detections (`lsst.afw.table.SourceCatalog`).
         """

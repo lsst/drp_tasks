@@ -11,7 +11,7 @@ ReprocessVisitImageTask
 Processing summary
 ==================
 
-``ReprocessVisitImageTask`` reads in the one or two post-ISR single-exposure images that correspond to a single ``{visit, detector}`` combination, combines them into a single image (via :lsst-task:`~lsst.pipe.base.snapCombine.SnapCombineTask`).
+``ReprocessVisitImageTask`` reads in the one or two post-ISR single-exposure images that correspond to a single ``{visit, detector}`` combination, combines them into a single image (via :lsst-task:`~lsst.pipe.tasks.snapCombine.SnapCombineTask`).
 It then applies calibration-model objects produced upstream.
 These include:
 
@@ -21,8 +21,8 @@ These include:
 - the photometric solution (`lsst.afw.image.PhotoCalib`)
 - a background model (`lsst.afw.math.BackgroundList`)
 
-``ReprocessVisitImageTask`` then detects new sources (:lsst-task:`~lsst.meas.algorithms.detection.SourceDetectionTask`), deblends them (:lsst-task:`~lsst.meas.deblender.SourceDeblendTask`), measures them (:lsst-task:`~lsst.meas.base.SingleFrameMeasurementTask`), and applies the aperture corrections loaded previously (:lsst-task:`~lsst.meas.algorithms.ApplyApCorrTaskTask`).
-Additional subtasks or configurations of :lsst-task:`~lsst.meas.base.SingleFrameMeasurementTask` may be used to ensure the calibration models are correctly reflected in all measurements, but these should be considered implementation details, despite being visible (and configurable) as regular subtasks.
+``ReprocessVisitImageTask`` then detects new sources (:lsst-task:`~lsst.meas.algorithms.detection.SourceDetectionTask`), deblends them (:lsst-task:`~lsst.meas.deblender.SourceDeblendTask`), measures them (:lsst-task:`~lsst.meas.base.sfm.SingleFrameMeasurementTask`), and applies the aperture corrections loaded previously (:lsst-task:`~lsst.meas.base.applyApCorr.ApplyApCorrTask`).
+Additional subtasks or configurations of :lsst-task:`~lsst.meas.base.sfm.SingleFrameMeasurementTask` may be used to ensure the calibration models are correctly reflected in all measurements, but these should be considered implementation details, despite being visible (and configurable) as regular subtasks.
 
 The task's outputs are an `lsst.afw.image.ExposureF` that has been reprocessed and calibrated with the input calibration models and the `~lsst.afw.table.SourceCatalog` of single-visit measurements on that exposure.
 The background model is subtracted from the image and the photometric calibration is used to scale it to ``nJy`` pixel values, while the other calibration model objects are just attached to the stored image.
