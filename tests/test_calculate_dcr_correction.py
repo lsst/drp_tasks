@@ -265,15 +265,14 @@ class UtilityFunctionTestCase(lsst.utils.tests.TestCase):
         self.psf = psf/psf.sum()
 
     def testFitFootprintsAmplitude(self):
-        """The amplitude of a noiseless source is recovered exactly.
-
-        The numerator and denominator of the fit must be normalized the same
-        way; using `np.cov` for one and `np.var` for the other biases the
-        result by a factor of N/(N - 1).
+        """The amplitude of a noiseless source is recovered exactly, whatever
+        the background.
         """
         for flux in (1., 1000., 1e6):
-            with self.subTest(flux=flux):
-                self.assertFloatsAlmostEqual(fit_footprints(self.psf, flux*self.psf), flux, rtol=1e-12)
+            for background in (0., -20., 100.):
+                with self.subTest(flux=flux, background=background):
+                    self.assertFloatsAlmostEqual(fit_footprints(self.psf, flux*self.psf + background), flux,
+                                                 rtol=1e-9)
 
     def testFitFootprintsWithNoise(self):
         """The fit is unbiased in the presence of noise."""

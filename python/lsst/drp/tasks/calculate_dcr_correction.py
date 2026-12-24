@@ -997,9 +997,7 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
 
 
 def fit_footprints(model, image):
-    """Fit the amplitude of a model to an image.
-
-    This is the slope of a linear fit of ``image*model`` against ``model**2``.
+    """Fit the amplitude of a model to an image with a constant background.
 
     Parameters
     ----------
@@ -1013,14 +1011,8 @@ def fit_footprints(model, image):
     scale : `float`
         Amplitude of ``model`` that best fits ``image``.
     """
-    # Note that the numerator and the denominator must be normalized the same
-    # way, so both sums are written out rather than using `np.cov` and
-    # `np.var`, whose default degrees of freedom differ.
-    x = image.ravel()*model.ravel()
-    y = model.ravel()**2
-    xCentered = x - np.mean(x)
-    yCentered = y - np.mean(y)
-    return np.sum(xCentered*yCentered)/np.sum(yCentered*yCentered)
+    centered = model - np.mean(model)
+    return np.sum(centered*image)/np.sum(centered**2)
 
 
 def calculate_locus_weights(throughput, effectiveWavelength, bandwidth, nSubfilters):
