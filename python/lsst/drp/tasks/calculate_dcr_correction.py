@@ -282,21 +282,23 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
         inputData = butlerQC.get(inputRefs)
         # Construct skyInfo expected by run
         skyMap = inputData.pop("skyMap")
-        throughput = inputData.pop("throughput")
-        band = fitThroughput(throughput)
         outputDataId = butlerQC.quantum.dataId
 
         skyInfo = makeSkyInfo(
             skyMap, tractId=outputDataId["tract"], patchId=outputDataId["patch"]
         )
 
-        # Construct list of input Deferred Datasets
-        warpRefList = self.prepareInputs(inputData.pop("inputWarps"))
-        self.log.info("Found %d input warps", len(warpRefList))
-        if len(warpRefList) == 0:
-            raise pipeBase.NoWorkFound("No coadd temporary exposures found")
-
+        # Only use the warps that went into the coadd.
         templateCoadd = inputData.pop("templateCoadd")
+        visits = set(templateCoadd.getInfo().getCoaddInputs().ccds["visit"])
+        warpRefList = self.prepareInputs([ref for ref in inputData.pop("inputWarps")
+                                          if ref.dataId["visit"] in visits])
+        self.log.info("Found warps of %d of the %d visits in the coadd", len(warpRefList), len(visits))
+        if len(warpRefList) == 0:
+            raise pipeBase.NoWorkFound("No warps found for the visits in the coadd")
+        throughput = inputData.pop("throughput")
+        band = fitThroughput(throughput)
+
         objectCatalog = inputData.pop("objectCatalog")
         objectTable = None
         if self.config.useColors:

@@ -20,6 +20,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """Tests of measuring the DCR correction of the sources in a coadd."""
 import unittest
+import unittest.mock
 
 import astropy.units as u
 from astropy.table import MaskedColumn, Table
@@ -43,6 +44,7 @@ import lsst.pipe.base as pipeBase
 import lsst.utils.tests
 
 from lsst.drp.tasks.calculate_dcr_correction import (
+    _COLOR_COLUMNS,
     CalculateDcrCorrectionConfig,
     CalculateDcrCorrectionTask,
     calculate_locus_weights,
@@ -563,6 +565,35 @@ class PrepareInputsTestCase(DcrTestBase):
         with self.assertRaises(pipeBase.NoWorkFound):
             self.runWithNoSources(handles)
 
+    def runQuantum(self, visits):
+        """Run the task on warps of the given visits, and return the arguments
+        that `run` was called with.
+        """
+        def handle(dataset, **dataId):
+            storageClass = "ArrowAstropy" if isinstance(dataset, Table) else "ExposureF"
+            return pipeBase.InMemoryDatasetHandle(dataset, storageClass=storageClass, dataId=dataId,
+                                                  copy=False)
+
+        inputs = {"skyMap": None, "templateCoadd": self.makeCoadd()[0], "objectCatalog": None,
+                  "objectTable": handle(Table({name: [1.] for name in _COLOR_COLUMNS + ("extra",)})),
+                  "inputWarps": [handle(self.makeWarp(), visit=visit) for visit in visits],
+                  "throughput": makeThroughput()}
+        butlerQC = unittest.mock.MagicMock()
+        butlerQC.get.return_value = inputs
+        with unittest.mock.patch("lsst.drp.tasks.calculate_dcr_correction.makeSkyInfo"), \
+                unittest.mock.patch.object(self.task, "run") as run:
+            self.task.runQuantum(butlerQC, None, None)
+        return run.call_args.kwargs
+
+    def testRunQuantumSelectsVisits(self):
+        """Only the warps of the visits in the coadd are used."""
+        kwargs = self.runQuantum([100, 101, 999])
+        self.assertEqual([ref.dataId["visit"] for ref in kwargs["warpRefList"]], [100, 101])
+        self.assertEqual(set(kwargs["objectTable"].colnames), set(_COLOR_COLUMNS))
+
+        with self.assertRaises(pipeBase.NoWorkFound):
+            self.runQuantum([999])
+
 
 class PsfModelTestCase(DcrTestBase):
     """Tests of the PSF handling and of the subfilter fit."""
@@ -855,8 +886,7 @@ class DcrCorrectionRoundTripTestCase(DcrTestBase):
         template.image.array[:] = BACKGROUND + smeared
         template.setWcs(self.wcs)
         before = template.image.array.copy()
-        GetTemplateTask(config=config).applyDcr(template, scienceVisitInfo, catalog,
-                                                EFFECTIVE_WAVELENGTH, BANDWIDTH)
+        GetTemplateTask(config=config).applyDcr(template, scienceVisitInfo, catalog)
 
         self.assertTrue(np.all(np.isfinite(template.image.array)))
         self.assertFloatsAlmostEqual(template.image.array.sum(), before.sum(), rtol=1e-4)
@@ -974,7 +1004,7 @@ class RunTestCase(DcrTestBase):
         config = GetTemplateConfig()
         config.useDcrCorrection = True
         template = self.makeExposure(self.before)
-        GetTemplateTask(config=config).applyDcr(template, visitInfo, catalog, EFFECTIVE_WAVELENGTH, BANDWIDTH)
+        GetTemplateTask(config=config).applyDcr(template, visitInfo, catalog)
         average = np.mean([self.drawStars(info, self.averageWeights) for info in self.visitInfos.values()],
                           axis=0)
         truth = self.drawStars(visitInfo) - self.drawStars(visitInfo, self.averageWeights) + average
