@@ -25,18 +25,18 @@ import unittest.mock
 import astropy.units as u
 from astropy.table import MaskedColumn, Table
 import numpy as np
-from scipy import ndimage
+from scipy import signal
 
 import lsst.afw.coord as afwCoord
 import lsst.afw.detection as afwDet
 import lsst.afw.image as afwImage
 import lsst.afw.math as afwMath
 import lsst.afw.table as afwTable
-from lsst.afw.geom import SpanSet, makeSkyWcs
+from lsst.afw.geom import makeSkyWcs
 from lsst.daf.base import DateTime
 import lsst.geom as geom
 from lsst.geom import degrees
-from lsst.ip.diffim.dcrModel import calculateDcr
+from lsst.ip.diffim.dcrModel import calculateDcr, calculateDcrTransfer
 from lsst.ip.diffim.getTemplate import GetTemplateConfig, GetTemplateTask
 from lsst.meas.algorithms import KernelPsf
 import lsst.pex.config as pexConfig
@@ -45,12 +45,12 @@ import lsst.utils.tests
 
 from lsst.drp.tasks.calculate_dcr_correction import (
     _COLOR_COLUMNS,
+    _SourceModel,
     CalculateDcrCorrectionConfig,
     CalculateDcrCorrectionTask,
     calculate_locus_weights,
     fit_footprints,
     interpolate_weights,
-    stack_dcr_footprints,
 )
 
 
@@ -58,13 +58,10 @@ from lsst.drp.tasks.calculate_dcr_correction import (
 EFFECTIVE_WAVELENGTH = 476.31
 BANDWIDTH = 552. - 405.
 SUBFILTER_WEIGHTS = np.array([0.45, 0.33, 0.22])
-# A second, redder source, so that the average differs from the first one.
-RED_WEIGHTS = np.array([0.25, 0.35, 0.40])
-AVERAGE_WEIGHTS = (SUBFILTER_WEIGHTS + RED_WEIGHTS)/2
+AVERAGE_WEIGHTS = np.array([0.35, 0.34, 0.31])
 SOURCE_FLUX = 1000.
 PIXEL_SCALE = 0.2  # arcseconds/pixel
-PSF_SIGMA = 1.5  # pixels
-BACKGROUND = 10.
+PSF_SIGMA = 2.  # pixels
 
 
 def makeThroughput():
@@ -72,6 +69,11 @@ def makeThroughput():
     wavelength = np.arange(380., 580.5, 0.5)
     inBand = np.abs(wavelength - EFFECTIVE_WAVELENGTH) < BANDWIDTH/2
     return Table({"wavelength": wavelength*u.nm, "throughput": np.where(inBand, 0.5, 0.)})
+
+
+def getCoaddWeight(visit):
+    """Weight of each simulated visit in the coadd."""
+    return 1. + visit % 4
 
 
 def makeVisitInfo(elevation, hourAngle):
@@ -122,104 +124,89 @@ class CountingHandle:
 
 
 class DcrTestBase(lsst.utils.tests.TestCase):
-    """Shared simulation of one point source seen in several visits."""
+    """Shared simulation of one patch seen in several visits.
+
+    The PSF of each visit is the image of a star with ``AVERAGE_WEIGHTS``, as
+    one measured from the stars in the image would be.
+    """
     def setUp(self):
-        self.size = 80
-        self.bbox = geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(self.size, self.size))
-        self.center = geom.Point2D(self.size//2, self.size//2)
-        self.wcs = makeSkyWcs(self.center, geom.SpherePoint(0*degrees, 0*degrees),
+        self.bbox = geom.Box2I(geom.Point2I(1000, 2000), geom.Extent2I(100, 100))
+        self.center = geom.Point2D(1050.3, 2049.8)
+        self.wcs = makeSkyWcs(geom.Point2D(self.bbox.getCenter()), geom.SpherePoint(0*degrees, 0*degrees),
                               np.array([[-PIXEL_SCALE/3600, 0], [0, PIXEL_SCALE/3600]]))
-        yy, xx = np.mgrid[0:self.size, 0:self.size]
-        psf = np.exp(-((xx - self.center.getX())**2 + (yy - self.center.getY())**2)/(2*PSF_SIGMA**2))
-        self.psf = psf/psf.sum()
-        self.config = CalculateDcrCorrectionConfig()
-        self.task = CalculateDcrCorrectionTask(config=self.config)
-        self.footprintBox = geom.Box2I.makeCenteredBox(
-            center=self.center,
-            size=geom.Extent2I(self.config.footprintSize, self.config.footprintSize))
-        self.region = (slice(self.footprintBox.getBeginY(), self.footprintBox.getEndY()),
-                       slice(self.footprintBox.getBeginX(), self.footprintBox.getEndX()))
+        self.averageWeights = AVERAGE_WEIGHTS
         self.visitInfos = {100 + index: makeVisitInfo(elevation, hourAngle)
                            for index, (elevation, hourAngle)
                            in enumerate((elevation, hourAngle)
-                                        for elevation in (60., 45., 35.)
-                                        for hourAngle in (20., 90., 150.))}
+                                        for elevation in (65., 50., 40.)
+                                        for hourAngle in (20., 70., 100.))}
+        self.setConfig()
+
+    def setConfig(self, **overrides):
+        self.config = CalculateDcrCorrectionConfig()
+        for name, value in overrides.items():
+            setattr(self.config, name, value)
+        self.task = CalculateDcrCorrectionTask(config=self.config)
 
     def dcrShift(self, visitInfo):
         """The shift of each subfilter, relative to the average source."""
-        shifts = np.array(calculateDcr(visitInfo, self.wcs, EFFECTIVE_WAVELENGTH, BANDWIDTH,
-                                       self.config.dcrNumSubfilters))
-        return shifts - AVERAGE_WEIGHTS @ shifts
+        shifts = np.array(calculateDcr(visitInfo, self.wcs, EFFECTIVE_WAVELENGTH, BANDWIDTH, 3))
+        return shifts - self.averageWeights @ shifts
 
-    def smear(self, visitInfo, weights=SUBFILTER_WEIGHTS):
-        """The unit-flux appearance of the source in one visit."""
-        return sum(weight*ndimage.shift(self.psf, shift)
-                   for weight, shift in zip(weights, self.dcrShift(visitInfo)))
+    def drawStar(self, bbox, x, y, shifts, weights):
+        """The image of a star with unit flux."""
+        yy, xx = np.mgrid[bbox.getBeginY():bbox.getEndY(), bbox.getBeginX():bbox.getEndX()]
+        return sum(weight*np.exp(-((xx - x - dx)**2 + (yy - y - dy)**2)/(2*PSF_SIGMA**2))
+                   for (dy, dx), weight in zip(shifts, weights))/(2*np.pi*PSF_SIGMA**2)
 
-    def makeWarp(self, visitInfo=None, bunit="nJy", allNaN=False, psfSize=25, psfSigma=PSF_SIGMA):
-        warp = afwImage.ExposureF(self.bbox)
-        warp.image.array[:] = np.nan if allNaN else BACKGROUND
+    def makePsf(self, visitInfo, size=41):
+        image = afwImage.ImageD(size, size)
+        image.array[:] = self.drawStar(image.getBBox(), size//2, size//2, self.dcrShift(visitInfo),
+                                       self.averageWeights)
+        return KernelPsf(afwMath.FixedKernel(image))
+
+    def makeWarp(self, visitInfo=None, image=0., bunit="nJy", allNaN=False, psfSize=41):
+        visitInfo = makeVisitInfo(45., 100.) if visitInfo is None else visitInfo
+        warp = afwImage.ExposureF(self.bbox, self.wcs)
+        warp.image.array[:] = np.nan if allNaN else image
         warp.variance.array[:] = 1.
-        warp.setWcs(self.wcs)
-        warp.setPsf(afwDet.GaussianPsf(psfSize, psfSize, psfSigma))
-        warp.getInfo().setVisitInfo(makeVisitInfo(45., 100.) if visitInfo is None else visitInfo)
+        warp.setPsf(self.makePsf(visitInfo, psfSize))
+        warp.info.setVisitInfo(visitInfo)
         if bunit is not None:
             warp.metadata["BUNIT"] = bunit
         return warp
 
-    def makeHeavyFootprint(self, array, bbox=None):
-        bbox = self.footprintBox if bbox is None else bbox
-        maskedImage = afwImage.MaskedImageF(self.bbox)
-        maskedImage.image.array[:] = array
-        return afwDet.HeavyFootprintF(afwDet.Footprint(SpanSet(bbox)), maskedImage)
-
-    def makeLookupTables(self, weights=SUBFILTER_WEIGHTS, visits=None, recordId=7):
-        """Build the per-visit models `calculateTemplateResidual` consumes.
-
-        The subfilter and un-shifted models hold the PSF normalized to unit
-        flux; the flux of the source comes from the cutout's ``modelFlux``.
-        """
-        visits = list(self.visitInfos) if visits is None else visits
-        tempCat = self.task.initialize_dcr_catalog()
-        subfilters, cutouts, unshifted = {recordId: {}}, {recordId: {}}, {recordId: {}}
-        for visit in visits:
-            visitInfo = self.visitInfos[visit]
-            records = []
-            for weight, shift in zip(weights, self.dcrShift(visitInfo)):
-                record = tempCat.addNew()
-                record.setId(recordId)
-                record["modelFlux"] = weight
-                record.setFootprint(self.makeHeavyFootprint(ndimage.shift(self.psf, shift)))
-                records.append(record)
-            subfilters[recordId][visit] = records
-            cutout = tempCat.addNew()
-            cutout.setId(recordId)
-            cutout["modelFlux"] = SOURCE_FLUX
-            cutout["base_SdssCentroid_x"], cutout["base_SdssCentroid_y"] = self.center
-            cutout.setFootprint(self.makeHeavyFootprint(np.zeros_like(self.psf)))
-            cutouts[recordId][visit] = cutout
-            unshifted[recordId][visit] = self.psf[self.region].copy()
-        return recordId, subfilters, cutouts, unshifted
-
-    def makeCoadd(self, visits=None):
-        """A coadd of the DCR-smeared source, with its input visit list."""
-        visits = list(self.visitInfos) if visits is None else visits
-        smeared = SOURCE_FLUX*np.mean([self.smear(self.visitInfos[visit]) for visit in visits], axis=0)
-        coadd = afwImage.ExposureF(self.bbox)
-        coadd.image.array[:] = BACKGROUND + smeared
+    def makeCoadd(self, image=0., visitInfos=None):
+        """Make a coadd that records its input visits."""
+        visitInfos = self.visitInfos if visitInfos is None else visitInfos
+        coadd = afwImage.ExposureF(self.bbox, self.wcs)
+        coadd.image.array[:] = image
         coadd.variance.array[:] = 1.
-        coadd.setWcs(self.wcs)
         schema = afwTable.ExposureTable.makeMinimalSchema()
         schema.addField("visit", type=np.int64, doc="Visit identifier.")
         schema.addField("weight", type=np.float64, doc="Coadd weight of the visit.")
         ccds = afwTable.ExposureCatalog(schema)
-        for visit in visits:
-            record = ccds.addNew()
-            record["visit"] = visit
-            record["weight"] = 1.
-            record.setVisitInfo(self.visitInfos[visit])
-        coadd.getInfo().setCoaddInputs(afwImage.CoaddInputs(afwTable.ExposureCatalog(schema), ccds))
-        return coadd, smeared
+        for visit, visitInfo in visitInfos.items():
+            # Two detectors of each visit.
+            for _ in range(2):
+                record = ccds.addNew()
+                record["visit"] = visit
+                record["weight"] = getCoaddWeight(visit)
+                if visitInfo is not None:
+                    record.setVisitInfo(visitInfo)
+        coadd.info.setCoaddInputs(afwImage.CoaddInputs(afwTable.ExposureCatalog(schema), ccds))
+        return coadd
+
+    def makeSource(self, weights=AVERAGE_WEIGHTS, position=None, sigma=100., hasColor=True, doFit=True):
+        """Make an empty model of one source."""
+        position = self.center if position is None else position
+        size = self.config.footprintSize
+        record, = self.makeObjectCatalog([{"id": 7, "flux": SOURCE_FLUX}])
+        return _SourceModel(record=record, position=position,
+                            bbox=geom.Box2I.makeCenteredBox(position, geom.Extent2I(size, size)),
+                            flux=SOURCE_FLUX, weights=np.array(weights), sigma=sigma, hasColor=hasColor,
+                            doFit=doFit, unshifted=np.zeros((size, size)),
+                            subfilters=np.zeros((3, size, size)))
 
     def makeObjectCatalog(self, sources):
         """Build a minimal object catalog.
@@ -233,32 +220,36 @@ class DcrTestBase(lsst.utils.tests.TestCase):
         schema.addField("base_CircularApertureFlux_12_0_instFlux", type=np.float64, doc="Flux.")
         schema.addField("base_CircularApertureFlux_12_0_instFluxErr", type=np.float64, doc="Error.")
         schema.getAliasMap().set("slot_CalibFlux", "base_CircularApertureFlux_12_0")
+        schema.addField("base_PsfFlux_instFlux", type=np.float64, doc="PSF flux.")
+        schema.addField("base_PsfFlux_instFluxErr", type=np.float64, doc="PSF flux error.")
+        schema.getAliasMap().set("slot_PsfFlux", "base_PsfFlux")
         schema.addField("base_SdssCentroid_x", type=np.float64, doc="Centroid x.")
         schema.addField("base_SdssCentroid_y", type=np.float64, doc="Centroid y.")
         schema.getAliasMap().set("slot_Centroid", "base_SdssCentroid")
         schema.addField("base_SdssCentroid_flag", type="Flag", doc="Centroid failed.")
         schema.addField("base_SdssShape_flag", type="Flag", doc="Shape failed.")
         schema.addField("base_ClassificationSizeExtendedness_value", type=np.float64, doc="Extended.")
-        schema.addField("base_FootprintArea_value", type=np.int32, doc="Footprint area.")
+        schema.addField("base_PixelFlags_flag_saturatedCenter", type="Flag", doc="Saturated.")
         schema.addField("deblend_nChild", type=np.int32, doc="Number of deblended children.")
         catalog = afwTable.SourceCatalog(schema)
         for source in sources:
             values = {"snr": 100., "parent": 0, "nChild": 0, "centroidFlag": False,
-                      "shapeFlag": False, "extendedness": 0.1, "area": 400,
+                      "shapeFlag": False, "extendedness": 0.1, "saturated": False,
                       "x": self.center.getX(), "y": self.center.getY()}
             values.update(source)
             record = catalog.addNew()
             if "id" in values:
                 record.setId(values["id"])
-            flux = values.get("calibFlux", values["snr"]*2.)
+            flux = values.get("flux", values["snr"]*2.)
             record["base_CircularApertureFlux_12_0_instFlux"] = flux
             record["base_CircularApertureFlux_12_0_instFluxErr"] = flux/values["snr"]
+            record["base_PsfFlux_instFlux"] = values.get("psfFlux", flux)
             record.setParent(values["parent"])
             record["deblend_nChild"] = values["nChild"]
             record["base_SdssCentroid_flag"] = values["centroidFlag"]
             record["base_SdssShape_flag"] = values["shapeFlag"]
             record["base_ClassificationSizeExtendedness_value"] = values["extendedness"]
-            record["base_FootprintArea_value"] = values["area"]
+            record["base_PixelFlags_flag_saturatedCenter"] = values["saturated"]
             record["base_SdssCentroid_x"] = values["x"]
             record["base_SdssCentroid_y"] = values["y"]
         return catalog
@@ -377,10 +368,6 @@ class LocusWeightsTestCase(lsst.utils.tests.TestCase):
 class FilterObjectCatalogTestCase(DcrTestBase):
     """Tests of which sources are selected to be modeled."""
 
-    def selected(self, sources):
-        return {record.getId() for record in self.task.filter_object_catalog(
-            self.makeObjectCatalog(sources))}
-
     def testBlendSelection(self):
         """Isolated sources and deblended children are used, but not the
         blended parents that those children came from.
@@ -403,10 +390,12 @@ class FilterObjectCatalogTestCase(DcrTestBase):
         cases = [({}, True, "clean"),
                  ({"snr": self.config.minimumSNR/2}, False, "too faint"),
                  ({"snr": self.config.maximumSNR*2}, False, "too bright"),
+                 ({"psfFlux": -10.}, False, "negative PSF flux"),
+                 ({"psfFlux": np.nan}, False, "no PSF flux"),
                  ({"centroidFlag": True}, False, "centroid failed"),
                  ({"shapeFlag": True}, False, "shape failed"),
-                 ({"extendedness": 0.9}, False, "extended"),
-                 ({"area": 4*self.config.footprintSize**2}, False, "footprint too large")]
+                 ({"saturated": True}, False, "saturated"),
+                 ({"extendedness": 0.9}, False, "extended")]
         catalog = self.makeObjectCatalog([case[0] for case in cases])
         kept = {record.getId() for record in self.task.filter_object_catalog(catalog)}
         for record, (_, expected, label) in zip(catalog, cases):
@@ -418,13 +407,12 @@ class FilterObjectCatalogTestCase(DcrTestBase):
         self.assertEqual(len(self.task.filter_object_catalog(self.makeObjectCatalog([]))), 0)
 
 
-class WeightPriorsTestCase(DcrTestBase):
-    """Tests of the weights expected for each source."""
+class SourceModelsTestCase(DcrTestBase):
+    """Tests of the weights and position that are expected for each source."""
 
     def setUp(self):
         super().setUp()
-        self.locus = calculate_locus_weights(makeThroughput(), EFFECTIVE_WAVELENGTH, BANDWIDTH,
-                                             self.config.dcrNumSubfilters)
+        self.locus = calculate_locus_weights(makeThroughput(), EFFECTIVE_WAVELENGTH, BANDWIDTH, 3)
 
     def testGetColors(self):
         flux = np.array([100., 100., -5., np.nan, 100.])
@@ -437,26 +425,28 @@ class WeightPriorsTestCase(DcrTestBase):
         self.assertEqual(list(colors), [2**60])
         self.assertFloatsAlmostEqual(colors[2**60], 2.5*np.log10(2.5), rtol=1e-12)
 
-    def makePriors(self, sources, colors):
+    def makeSources(self, sources, colors, coaddShift=np.zeros((3, 2))):
         objectCatalog = self.makeObjectCatalog(sources)
-        return self.task.make_weight_priors(self.task.filter_object_catalog(objectCatalog), objectCatalog,
-                                            colors, *self.locus)
+        models = self.task.make_source_models(self.task.filter_object_catalog(objectCatalog), objectCatalog,
+                                              colors, *self.locus, coaddShift)
+        return {model.record.getId(): model for model in models}
 
     def testWeightsFromColor(self):
         """Every source with a color is used, but only the bright ones are
         fit to the pixels.
         """
         bright, faint = self.config.minimumFitSNR*2, self.config.minimumFitSNR/2
-        sources = [{"id": 1, "snr": bright, "x": 10.}, {"id": 2, "snr": faint, "x": 70.},
-                   {"id": 3, "snr": bright, "x": 130.}, {"id": 4, "snr": faint, "x": 190.}]
-        refCat, priors = self.makePriors(sources, {1: 0.4, 2: 2.0})
+        models = self.makeSources([{"id": 1, "snr": bright, "x": 10.}, {"id": 2, "snr": faint, "x": 70.},
+                                   {"id": 3, "snr": bright, "x": 130.}, {"id": 4, "snr": faint, "x": 190.}],
+                                  {1: 0.4, 2: 2.0})
         # There is nothing to correct for a faint source with no color.
-        self.assertEqual([record.getId() for record in refCat], [1, 2, 3])
-        self.assertEqual([priors[i].doFit for i in (1, 2, 3)], [True, False, True])
+        self.assertEqual(set(models), {1, 2, 3})
+        self.assertEqual([models[i].doFit for i in (1, 2, 3)], [True, False, True])
+        self.assertEqual([models[i].hasColor for i in (1, 2, 3)], [True, True, False])
         for recId, color in ((1, 0.4), (2, 2.0), (3, self.config.averageColor)):
-            self.assertFloatsAlmostEqual(priors[recId].weights, interpolate_weights(color, *self.locus))
-        self.assertEqual(priors[1].sigma, self.config.colorWeightSigma)
-        self.assertEqual(priors[3].sigma, self.config.noColorWeightSigma)
+            self.assertFloatsAlmostEqual(models[recId].weights, interpolate_weights(color, *self.locus))
+        self.assertEqual(models[1].sigma, self.config.colorWeightSigma)
+        self.assertEqual(models[3].sigma, self.config.noColorWeightSigma)
 
     def testNeighbors(self):
         """Sources with a bright neighbor are not fit to the pixels."""
@@ -467,50 +457,61 @@ class WeightPriorsTestCase(DcrTestBase):
                  (outside, 1., True, "distant neighbor")]
         for distance, ratio, doFit, label in cases:
             with self.subTest(case=label):
-                _, priors = self.makePriors([{"id": 1, "snr": snr, "x": 40.},
-                                             {"id": 2, "snr": snr*ratio, "x": 40. + distance}], {1: 0.5})
-                self.assertEqual(priors[1].doFit, doFit)
+                models = self.makeSources([{"id": 1, "snr": snr, "x": 40.},
+                                           {"id": 2, "snr": snr*ratio, "x": 40. + distance}], {1: 0.5})
+                self.assertEqual(models[1].doFit, doFit)
         # The blended parent that a source came from is not a neighbor.
-        _, priors = self.makePriors([{"id": 1, "snr": snr}, {"id": 2, "snr": snr, "nChild": 2}], {1: 0.5})
-        self.assertTrue(priors[1].doFit)
+        models = self.makeSources([{"id": 1, "snr": snr}, {"id": 2, "snr": snr, "nChild": 2}], {1: 0.5})
+        self.assertTrue(models[1].doFit)
+
+    def testPosition(self):
+        """The average shift of a source in the coadd is removed from its
+        position.
+        """
+        coaddShift = np.array([[0.3, -0.2], [0., 0.], [-0.2, 0.4]])
+        models = self.makeSources([{"id": 1, "x": 500.25, "y": 600.5}], {1: 0.2}, coaddShift=coaddShift)
+        dy, dx = models[1].weights @ coaddShift
+        self.assertFloatsAlmostEqual(models[1].position.getX(), 500.25 - dx, rtol=1e-12)
+        self.assertFloatsAlmostEqual(models[1].position.getY(), 600.5 - dy, rtol=1e-12)
 
     def testEmptyCatalog(self):
-        refCat, _ = self.makePriors([], {})
-        self.assertEqual(len(refCat), 0)
+        self.assertEqual(self.makeSources([], {}), {})
 
-    def testCoaddShift(self):
+    def readCoaddInputs(self, visitInfos):
+        return self.task.read_coadd_inputs(self.makeCoadd(visitInfos=visitInfos), EFFECTIVE_WAVELENGTH,
+                                           BANDWIDTH, AVERAGE_WEIGHTS)
+
+    def testReadCoaddInputs(self):
         """The shifts are averaged over the visits, relative to the average
         source.
         """
-        coadd, _ = self.makeCoadd()
-        shift = self.task.calculate_coadd_shift(coadd, EFFECTIVE_WAVELENGTH, BANDWIDTH, AVERAGE_WEIGHTS)
-        expected = np.mean([self.dcrShift(visitInfo) for visitInfo in self.visitInfos.values()], axis=0)
+        weights, shift = self.readCoaddInputs(self.visitInfos)
+        self.assertEqual(weights, {visit: getCoaddWeight(visit) for visit in self.visitInfos})
+        expected = np.average([self.dcrShift(visitInfo) for visitInfo in self.visitInfos.values()], axis=0,
+                              weights=list(weights.values()))
         self.assertFloatsAlmostEqual(AVERAGE_WEIGHTS @ shift, 0., atol=1e-12)
         self.assertFloatsAlmostEqual(shift, expected, atol=1e-10)
 
-    def testCombineVisitWeights(self):
-        """The typical offset of the fit sources is removed from them."""
-        expected = {1: [0.4, 0.3, 0.3], 2: [0.3, 0.4, 0.3], 3: [0.2, 0.3, 0.5], 4: [0.5, 0.2, 0.3]}
-        priors = {recId: pipeBase.Struct(weights=np.array(weights), doFit=recId != 4)
-                  for recId, weights in expected.items()}
-        offset = np.array([0.05, 0.02, -0.07])
-        special = np.array([0.1, 0., -0.1])
-        models = {}
-        for recId, weights in expected.items():
-            fitted = np.array(weights)
-            if recId != 4:
-                fitted += offset
-            if recId == 3:
-                fitted += special
-            # The total flux of each visit should not matter.
-            models[recId] = {visit: [{"modelFlux": total*weight} for weight in fitted]
-                             for visit, total in ((1, 0.9), (2, 1.), (3, 1.1))}
-        models[5] = {}
-        weights = self.task.combine_visit_weights(models, priors)
-        self.assertEqual(set(weights), set(expected))
-        for recId, values in expected.items():
-            truth = np.array(values) + (special if recId == 3 else 0.)
-            self.assertFloatsAlmostEqual(weights[recId], truth, atol=1e-12)
+    def testReadCoaddInputsUnusedDetector(self):
+        """A visit is kept if only some of its detectors were not used."""
+        coadd = self.makeCoadd()
+        coadd.info.getCoaddInputs().ccds[0]["weight"] = 0.
+        weights, shift = self.task.read_coadd_inputs(coadd, EFFECTIVE_WAVELENGTH, BANDWIDTH, AVERAGE_WEIGHTS)
+        expectedWeights, expectedShift = self.readCoaddInputs(self.visitInfos)
+        self.assertEqual(weights, expectedWeights)
+        self.assertFloatsEqual(shift, expectedShift)
+
+    def testReadCoaddInputsMissingMetadata(self):
+        """Visits without the metadata to calculate DCR do not matter."""
+        visitInfos = dict(self.visitInfos)
+        visitInfos[1] = None
+        visitInfos[2] = makeVisitInfo(np.nan, 20.)
+        weights, shift = self.readCoaddInputs(visitInfos)
+        self.assertEqual(set(weights), set(visitInfos))
+        self.assertFloatsAlmostEqual(shift, self.readCoaddInputs(self.visitInfos)[1], atol=1e-12)
+        with self.assertLogs("lsst.calculateDcrCorrection", level="WARNING"):
+            _, shift = self.readCoaddInputs({1: None})
+        self.assertFloatsEqual(shift, np.zeros((3, 2)))
 
 
 class PrepareInputsTestCase(DcrTestBase):
@@ -537,31 +538,28 @@ class PrepareInputsTestCase(DcrTestBase):
 
     def runWithNoSources(self, handles):
         """Run the task with an object catalog that selects nothing."""
-        coadd, _ = self.makeCoadd()
-        return self.task.run(warpRefList=handles, templateCoadd=coadd,
+        return self.task.run(warpRefList=handles, templateCoadd=self.makeCoadd(),
                              objectCatalog=self.makeObjectCatalog([]),
                              effectiveWavelength=EFFECTIVE_WAVELENGTH, bandwidth=BANDWIDTH,
                              bbox=self.bbox, throughput=makeThroughput())
 
     def testWarpsReadOnce(self):
         """Each warp's pixels are read exactly once, over the patch bbox."""
-        handles = [CountingHandle(self.makeWarp(), 100 + index) for index in range(4)]
-        self.runWithNoSources(handles)
+        handles = [CountingHandle(self.makeWarp(), visit) for visit in self.visitInfos]
+        result = self.runWithNoSources(handles)
+        self.assertEqual(len(result.dcrCorrectionCatalog), 0)
         for handle in handles:
             self.assertEqual(handle.pixelReads, [{"bbox": self.bbox}])
 
+    def testVisitsNotInCoadd(self):
+        """Warps that did not go into the coadd are not used."""
+        handles = [CountingHandle(self.makeWarp(), visit) for visit in (100, 999)]
+        self.runWithNoSources(handles)
+        self.assertEqual([len(handle.pixelReads) for handle in handles], [1, 0])
+
     def testNoWorkFoundAllEmpty(self):
         """Warps that contain no data cannot be modeled."""
-        handles = [CountingHandle(self.makeWarp(allNaN=True), 100 + index) for index in range(3)]
-        with self.assertRaises(pipeBase.NoWorkFound):
-            self.runWithNoSources(handles)
-
-    def testNoWorkFoundAllPsfRejected(self):
-        """Neither can warps whose PSF is a poor fit to the DCR model."""
-        config = CalculateDcrCorrectionConfig()
-        config.bad_psf_threshold = -1.
-        self.task = CalculateDcrCorrectionTask(config=config)
-        handles = [CountingHandle(self.makeWarp(), 100 + index) for index in range(3)]
+        handles = [CountingHandle(self.makeWarp(allNaN=True), visit) for visit in self.visitInfos]
         with self.assertRaises(pipeBase.NoWorkFound):
             self.runWithNoSources(handles)
 
@@ -574,7 +572,7 @@ class PrepareInputsTestCase(DcrTestBase):
             return pipeBase.InMemoryDatasetHandle(dataset, storageClass=storageClass, dataId=dataId,
                                                   copy=False)
 
-        inputs = {"skyMap": None, "templateCoadd": self.makeCoadd()[0], "objectCatalog": None,
+        inputs = {"skyMap": None, "templateCoadd": self.makeCoadd(), "objectCatalog": None,
                   "objectTable": handle(Table({name: [1.] for name in _COLOR_COLUMNS + ("extra",)})),
                   "inputWarps": [handle(self.makeWarp(), visit=visit) for visit in visits],
                   "throughput": makeThroughput()}
@@ -595,309 +593,154 @@ class PrepareInputsTestCase(DcrTestBase):
             self.runQuantum([999])
 
 
-class PsfModelTestCase(DcrTestBase):
-    """Tests of the PSF handling and of the subfilter fit."""
+class VisitModelTestCase(DcrTestBase):
+    """Tests of the model and the fit of a source in one visit."""
 
-    def testPsfImageInBBox(self):
-        """The PSF is placed at the requested position in the requested box."""
-        psf = afwDet.GaussianPsf(25, 25, PSF_SIGMA)
-        image = self.task.create_psf_image_in_bbox(psf, self.footprintBox,
-                                                   self.center.getX(), self.center.getY())
-        self.assertEqual(image.getBBox(), self.footprintBox)
-        peak = np.unravel_index(np.argmax(image.array), image.array.shape)
-        self.assertEqual(peak[1] + self.footprintBox.getBeginX(), int(self.center.getX()))
-        self.assertEqual(peak[0] + self.footprintBox.getBeginY(), int(self.center.getY()))
+    def setUp(self):
+        super().setUp()
+        self.visitInfo = makeVisitInfo(35., 90.)
+        self.shifts = self.dcrShift(self.visitInfo)
 
-    def testLargePsfWarns(self):
-        """A PSF larger than the footprint is truncated, so it is reported."""
-        warp = self.makeWarp(psfSize=self.config.footprintSize + 16)
-        with self.assertLogs("lsst.calculateDcrCorrection", level="WARNING") as logs:
-            metric, _ = self.task.check_psf(warp, EFFECTIVE_WAVELENGTH, BANDWIDTH)
-        self.assertTrue(any("does not fit in the footprintSize" in message
-                            for message in logs.output))
-        # Processing continues, so a usable metric is still returned.
-        self.assertTrue(np.isfinite(metric))
+    def draw(self, weights, position=None):
+        position = self.center if position is None else position
+        return SOURCE_FLUX*self.drawStar(self.bbox, position.getX(), position.getY(), self.shifts, weights)
 
-    def makeDcrBroadenedPsf(self, visitInfo, size=35):
-        """A PSF that is itself the sum of the DCR-shifted subfilter models."""
-        yy, xx = np.mgrid[:size, :size] - size//2
-        gaussian = np.exp(-(xx**2 + yy**2)/(2*PSF_SIGMA**2))
-        gaussian /= gaussian.sum()
-        array = sum(weight*ndimage.shift(gaussian, shift)
-                    for weight, shift in zip(SUBFILTER_WEIGHTS, self.dcrShift(visitInfo)))
-        kernel = afwMath.FixedKernel(afwImage.ImageD(np.ascontiguousarray(array, dtype=float)))
-        return KernelPsf(kernel)
+    def addVisit(self, warp, **kwargs):
+        source = self.makeSource(**kwargs)
+        transfer = calculateDcrTransfer(self.shifts, AVERAGE_WEIGHTS, source.unshifted.shape)
+        self.task.add_visit(source, warp, transfer, 2., 1)
+        return source
 
-    def testCheckPsfMetricGrowsWithDcr(self):
-        """The metric measures how far the PSF is from the DCR model.
-
-        A PSF with no chromatic broadening diverges further from the model as
-        the airmass, and so the size of the DCR shifts, increases.
+    def testPsfModels(self):
+        """The models have the size, position and DCR of the source, whatever
+        the size of the PSF image.
         """
-        metrics = []
-        for elevation in (80., 60., 40., 25.):
-            warp = self.makeWarp(visitInfo=makeVisitInfo(elevation, 90.))
-            metric, _ = self.task.check_psf(warp, EFFECTIVE_WAVELENGTH, BANDWIDTH)
-            metrics.append(metric)
-        self.assertEqual(metrics, sorted(metrics))
-        # The best and worst cases fall either side of the default threshold,
-        # so the check does reject visits in practice.
-        self.assertLess(metrics[0], self.config.bad_psf_threshold)
-        self.assertGreater(metrics[-1], self.config.bad_psf_threshold)
+        for psfSize in (25, 41):
+            with self.subTest(psfSize=psfSize):
+                source = self.addVisit(self.makeWarp(self.visitInfo, psfSize=psfSize), doFit=False)
+                self.assertEqual(source.coaddWeight, 2.)
+                self.assertFloatsAlmostEqual(np.tensordot(AVERAGE_WEIGHTS, source.subfilters, axes=1),
+                                             source.unshifted, atol=1e-14)
+                for weights in (AVERAGE_WEIGHTS, SUBFILTER_WEIGHTS):
+                    expected = self.drawStar(source.bbox, *self.center, self.shifts, weights)
+                    model = np.tensordot(weights, source.subfilters, axes=1)/2.
+                    self.assertFloatsAlmostEqual(model, expected, atol=0.02*expected.max())
 
-    def testCheckPsfPrefersDcrBroadenedPsf(self):
-        """At a given airmass, a PSF that is DCR broadened fits the model
-        better than one that is not.
+    def testNoData(self):
+        """A visit with no data at the source did not contribute to it."""
+        warp = self.makeWarp(self.visitInfo, image=self.draw(AVERAGE_WEIGHTS))
+        x, y = 1050, 2050
+        warp.mask[geom.Point2I(x, y)] = warp.mask.getPlaneBitMask("NO_DATA")
+        source = self.addVisit(warp)
+        self.assertEqual(source.coaddWeight, 0.)
+        self.assertEqual(source.visitWeights, [])
+
+    def testUndefinedPsf(self):
+        """Neither did a visit that has no PSF there."""
+        warp = unittest.mock.MagicMock(wraps=self.makeWarp(self.visitInfo))
+        warp.mask = self.makeWarp(self.visitInfo).mask
+        warp.psf.computeKernelImage.side_effect = afwDet.InvalidPsfError("No inputs here.")
+        source = self.addVisit(warp)
+        self.assertEqual(source.coaddWeight, 0.)
+
+    def testBadCutouts(self):
+        """Visits that can't be fit are still part of the model, since they
+        are in the coadd.
         """
-        visitInfo = makeVisitInfo(25., 90.)
-        broadened, _ = self.task.check_psf(
-            self.makeWarp(visitInfo=visitInfo), EFFECTIVE_WAVELENGTH, BANDWIDTH)
-        warp = self.makeWarp(visitInfo=visitInfo)
-        warp.setPsf(self.makeDcrBroadenedPsf(visitInfo))
-        matched, _ = self.task.check_psf(warp, EFFECTIVE_WAVELENGTH, BANDWIDTH)
-        self.assertLess(matched, broadened)
+        def masked(plane):
+            def modify(warp):
+                warp.mask[geom.Point2I(1052, 2051)] = warp.mask.getPlaneBitMask(plane)
+            return modify
 
-    def makeFitRecords(self, weights, background=0.):
-        """An image cutout and the subfilter models that should fit it."""
-        scratch = self.task.initialize_dcr_catalog()
-        visitInfo = makeVisitInfo(35., 90.)
-        shifts = self.dcrShift(visitInfo)
-        models = []
-        for shift in shifts:
-            record = scratch.addNew()
-            record["modelFlux"] = 1./self.config.dcrNumSubfilters
-            record.setFootprint(self.makeHeavyFootprint(ndimage.shift(self.psf, shift)))
-            models.append(record)
-        image = SOURCE_FLUX*sum(weight*ndimage.shift(self.psf, shift)
-                                for weight, shift in zip(weights, shifts)) + background
-        cutout = scratch.addNew()
-        cutout["modelFlux"] = SOURCE_FLUX
-        cutout.setFootprint(self.makeHeavyFootprint(image))
-        return cutout, models
+        def nan(warp):
+            warp.image[geom.Point2I(1040, 2040)] = np.nan
 
-    def testMinimizeFootprintResiduals(self):
+        def scale(factor):
+            def modify(warp):
+                warp.image.array *= factor
+            return modify
+
+        def nothing(warp):
+            pass
+
+        for modify, isGood, label in ((nothing, True, "good"), (masked("SAT"), False, "saturated"),
+                                      (masked("DETECTED"), True, "detected"), (nan, False, "NaN pixel"),
+                                      (scale(3.), False, "too bright"), (scale(0.3), False, "too faint"),
+                                      (scale(-5.), False, "negative")):
+            with self.subTest(case=label):
+                warp = self.makeWarp(self.visitInfo, image=self.draw(AVERAGE_WEIGHTS))
+                modify(warp)
+                source = self.addVisit(warp)
+                self.assertEqual(source.coaddWeight, 2.)
+                self.assertEqual(len(source.visitWeights), int(isGood))
+
+    def testNearEdge(self):
+        """A source is modeled in full even if part of it is off the patch."""
+        for position in (geom.Point2D(1002.2, 2050.1), geom.Point2D(1050., 2098.7)):
+            with self.subTest(position=position):
+                source = self.addVisit(self.makeWarp(self.visitInfo, self.draw(AVERAGE_WEIGHTS, position)),
+                                       position=position)
+                self.assertFalse(self.bbox.contains(source.bbox))
+                self.assertFloatsAlmostEqual(source.unshifted.sum(), 2., rtol=1e-3)
+                self.assertEqual(source.visitWeights, [])
+
+    def fitWeights(self, trueWeights, expectedWeights=AVERAGE_WEIGHTS, background=0., **kwargs):
+        # Draw the star from its own model, to test only the fit.
+        source = self.addVisit(self.makeWarp(self.visitInfo), doFit=False)
+        warp = self.makeWarp(self.visitInfo, image=background)
+        warp[source.bbox].image.array += SOURCE_FLUX*np.tensordot(trueWeights, source.subfilters, axes=1)/2.
+        source = self.addVisit(warp, weights=expectedWeights, **kwargs)
+        return source.visitWeights[0]
+
+    def testFitWeights(self):
         """The sub-band flux fractions of a source are recovered if the
         expected weights are very uncertain.
         """
-        cutout, models = self.makeFitRecords(SUBFILTER_WEIGHTS)
-        scales = self.task.minimize_footprint_residuals(cutout, models, AVERAGE_WEIGHTS, 100., 1)
-        self.assertFloatsAlmostEqual(np.array(scales), SUBFILTER_WEIGHTS, atol=1e-3)
+        self.assertFloatsAlmostEqual(self.fitWeights(SUBFILTER_WEIGHTS), SUBFILTER_WEIGHTS, atol=1e-3)
 
-    def testMinimizeFootprintResidualsWithBackground(self):
-        """They are still recovered when the cutout has a background.
+    def testFitWeightsWithBackground(self):
+        """A constant background is not absorbed into the weights."""
+        self.assertFloatsAlmostEqual(self.fitWeights(SUBFILTER_WEIGHTS, background=5.), SUBFILTER_WEIGHTS,
+                                     atol=1e-3)
 
-        The fit is on the mean subtracted residual, so a flat offset in the
-        cutout is not absorbed into the flux of the subfilters.
-        """
-        cutout, models = self.makeFitRecords(SUBFILTER_WEIGHTS, background=5.)
-        scales = self.task.minimize_footprint_residuals(cutout, models, AVERAGE_WEIGHTS, 100., 1)
-        self.assertFloatsAlmostEqual(np.array(scales), SUBFILTER_WEIGHTS, atol=1e-3)
-
-    def testMinimizeFootprintResidualsBounds(self):
-        """The fit stays inside the configured bounds."""
-        self.config.minimumModelFraction = 0.1
-        self.config.maximumModelFraction = 0.7
-        self.task = CalculateDcrCorrectionTask(config=self.config)
-        cutout, models = self.makeFitRecords(np.array([0.9, 0.05, 0.05]))
-        scales = self.task.minimize_footprint_residuals(cutout, models, AVERAGE_WEIGHTS, 100., 1)
-        for scale in scales:
-            self.assertGreaterEqual(scale, self.config.minimumModelFraction - 1e-9)
-            self.assertLessEqual(scale, self.config.maximumModelFraction + 1e-9)
-
-    def testMinimizeFootprintResidualsPrior(self):
+    def testFitWeightsPrior(self):
         """The fit is held closer to the expected weights the less uncertain
         they are.
         """
-        cutout, models = self.makeFitRecords(SUBFILTER_WEIGHTS)
         distances = []
         for sigma in (1e-4, 0.03, 100.):
-            scales = self.task.minimize_footprint_residuals(cutout, models, AVERAGE_WEIGHTS, sigma, 1)
-            weights = np.array(scales)/np.sum(scales)
-            distances.append(np.abs(weights - AVERAGE_WEIGHTS).max())
+            weights = self.fitWeights(SUBFILTER_WEIGHTS, sigma=sigma)
+            distances.append(np.abs(weights/np.sum(weights) - AVERAGE_WEIGHTS).max())
         self.assertLess(distances[0], 1e-3)
         self.assertEqual(distances, sorted(distances))
         self.assertGreater(distances[-1], 0.09)
 
+    def testFitWeightsBounds(self):
+        """The fit stays inside the configured bounds."""
+        self.setConfig(minimumModelFraction=0.1, maximumModelFraction=0.7)
+        weights = self.fitWeights(np.array([0.9, 0.05, 0.05]))
+        self.assertGreaterEqual(weights.min(), 0.1 - 1e-9)
+        self.assertLessEqual(weights.max(), 0.7 + 1e-9)
 
-class StackAndCatalogTestCase(DcrTestBase):
-    """Tests of stacking the models and writing the output catalog."""
-
-    def testStackTwoModels(self):
-        """Both the smeared and the un-shifted models are stacked the same way.
-        """
-        recordId, subfilters, cutouts, unshifted = self.makeLookupTables()
-        weights = {visit: 1. for visit in self.visitInfos}
-        model, averageModel, unshiftedModel, flux = stack_dcr_footprints(
-            subfilters[recordId], cutouts[recordId], unshifted[recordId], weights, AVERAGE_WEIGHTS)
-        self.assertFloatsAlmostEqual(flux, SOURCE_FLUX, rtol=1e-6)
-        expectedSmeared = SOURCE_FLUX*np.mean(
-            [self.smear(self.visitInfos[visit]) for visit in self.visitInfos], axis=0)
-        self.assertFloatsAlmostEqual(model, expectedSmeared[self.region], atol=1e-4)
-        expectedAverage = SOURCE_FLUX*np.mean(
-            [self.smear(visitInfo, AVERAGE_WEIGHTS) for visitInfo in self.visitInfos.values()], axis=0)
-        self.assertFloatsAlmostEqual(averageModel, expectedAverage[self.region], atol=1e-4)
-        self.assertFloatsAlmostEqual(unshiftedModel, SOURCE_FLUX*self.psf[self.region], atol=1e-4)
-        # The two models must differ, or the correction would be a no-op.
-        self.assertGreater(np.abs(model - unshiftedModel).max(), 0.1)
-
-    def testStackWeightGuards(self):
-        """Weights that cannot normalize the stack are an error."""
-        recordId, subfilters, cutouts, unshifted = self.makeLookupTables()
-        visits = list(self.visitInfos)
-        for label, weights in (("no visit in the coadd", {}),
-                               ("weights sum to zero", {visit: 0. for visit in visits}),
-                               ("weights are not finite", {visit: np.nan for visit in visits})):
-            with self.subTest(case=label):
-                with self.assertRaises(RuntimeError):
-                    stack_dcr_footprints(subfilters[recordId], cutouts[recordId],
-                                         unshifted[recordId], weights, AVERAGE_WEIGHTS)
-
-    def testStackShapeMismatch(self):
-        """An un-shifted model on a different grid is an error, not a
-        silently broadcast array.
-        """
-        recordId, subfilters, cutouts, unshifted = self.makeLookupTables()
-        visit = next(iter(unshifted[recordId]))
-        unshifted[recordId][visit] = np.zeros((4, 4))
-        with self.assertRaises(RuntimeError):
-            stack_dcr_footprints(subfilters[recordId], cutouts[recordId], unshifted[recordId],
-                                 {visit: 1. for visit in self.visitInfos}, AVERAGE_WEIGHTS)
-
-    def runTemplateResidual(self, weights=SUBFILTER_WEIGHTS, extraWeights=None):
-        """Model one source, and optionally a second one with other weights."""
-        recordId, subfilters, cutouts, unshifted = self.makeLookupTables(weights=weights)
-        sourceWeights = {recordId: weights}
-        if extraWeights is not None:
-            _, *extra = self.makeLookupTables(weights=extraWeights, recordId=recordId + 1)
-            sourceWeights[recordId + 1] = extraWeights
-            for table, extraTable in zip((subfilters, cutouts, unshifted), extra):
-                table.update(extraTable)
-        coadd, smeared = self.makeCoadd()
-        result = self.task.calculateTemplateResidual(coadd, subfilters, cutouts, unshifted,
-                                                     sourceWeights, AVERAGE_WEIGHTS)
-        return recordId, subfilters, smeared, result
-
-    def testResidualRemovesTheSource(self):
-        """The residual coadd has the model of the source subtracted."""
-        _, _, smeared, result = self.runTemplateResidual()
-        residual = result.residual.image.array
-        self.assertFloatsAlmostEqual(residual[self.region], BACKGROUND, atol=1e-3)
-        self.assertGreater(smeared.max(), 1.)
-
-    def testBothModelsStored(self):
-        """An un-shifted model, and a smeared model relative to the average
-        source, are stored for every source.
-        """
-        recordId, _, _, result = self.runTemplateResidual(extraWeights=RED_WEIGHTS)
-        self.assertEqual(set(result.templateFootprints), {recordId, recordId + 1})
-        self.assertEqual(set(result.coaddFootprints), {recordId, recordId + 1})
-        unshifted = result.templateFootprints[recordId].extractImage(fill=0.).array
-        self.assertFloatsAlmostEqual(unshifted, SOURCE_FLUX*self.psf[self.region], atol=1e-3)
-        relative = result.coaddFootprints[recordId].extractImage(fill=0.).array
-        expected = SOURCE_FLUX*np.mean([self.smear(visitInfo) - self.smear(visitInfo, AVERAGE_WEIGHTS)
-                                        for visitInfo in self.visitInfos.values()], axis=0)
-        self.assertGreater(np.abs(expected).max(), 0.1)
-        self.assertFloatsAlmostEqual(relative, expected[self.region], atol=1e-3)
-        # The two sources are equally far from their average on opposite sides.
-        other = result.coaddFootprints[recordId + 1].extractImage(fill=0.).array
-        self.assertFloatsAlmostEqual(relative, -other, atol=1e-3)
-
-    def testDegenerateRecordsSkipped(self):
-        """Sources with no weights produce no model."""
-        recordId, subfilters, cutouts, unshifted = self.makeLookupTables()
-        coadd, _ = self.makeCoadd()
-        result = self.task.calculateTemplateResidual(coadd, subfilters, cutouts, unshifted, {},
-                                                     AVERAGE_WEIGHTS)
-        self.assertEqual(len(result.templateFootprints), 0)
-        self.assertTrue(np.all(np.isfinite(result.residual.image.array)))
-
-    def testMakeDcrCatalogPairsRecords(self):
-        """Each source is written as a pair of records sharing an id."""
-        recordId, subfilters, _, result = self.runTemplateResidual(extraWeights=RED_WEIGHTS)
-        refCat = self.task.initialize_dcr_catalog()
-        reference = refCat.addNew()
-        reference.setId(recordId)
-        reference["base_SdssCentroid_x"], reference["base_SdssCentroid_y"] = self.center
-        catalog = self.task.make_dcr_catalog(refCat, subfilters, result.fluxLookupTable,
-                                             result.templateFootprints, result.coaddFootprints,
-                                             AVERAGE_WEIGHTS, EFFECTIVE_WAVELENGTH, BANDWIDTH)
-        self.assertEqual(len(catalog), 2)
-        self.assertEqual({record.getId() for record in catalog}, {recordId})
-        self.assertEqual(sorted(bool(record["isCoaddModel"]) for record in catalog), [False, True])
-        # Everything except the footprint is the same in both records.
-        first, second = catalog
-        for subfilter in range(self.config.dcrNumSubfilters):
-            for name in (f"subfilterWeight_{subfilter}", f"averageWeight_{subfilter}"):
-                self.assertEqual(first[name], second[name])
-            self.assertFloatsAlmostEqual(first[f"averageWeight_{subfilter}"],
-                                         AVERAGE_WEIGHTS[subfilter], rtol=1e-6)
-        self.assertEqual(first["modelFlux"], second["modelFlux"])
-        self.assertEqual(first.getFootprint().getBBox(), second.getFootprint().getBBox())
-
-    def testSubfilterWavelengths(self):
-        """The recorded subfilter wavelengths tile the band."""
-        recordId, subfilters, _, result = self.runTemplateResidual()
-        refCat = self.task.initialize_dcr_catalog()
-        reference = refCat.addNew()
-        reference.setId(recordId)
-        catalog = self.task.make_dcr_catalog(refCat, subfilters, result.fluxLookupTable,
-                                             result.templateFootprints, result.coaddFootprints,
-                                             AVERAGE_WEIGHTS, EFFECTIVE_WAVELENGTH, BANDWIDTH)
-        nSubfilters = self.config.dcrNumSubfilters
-        wavelengths = [catalog[0][f"subfilterWavelength_{index}"] for index in range(nSubfilters)]
-        self.assertFloatsAlmostEqual(np.mean(wavelengths), EFFECTIVE_WAVELENGTH, rtol=1e-5)
-        self.assertFloatsAlmostEqual(np.array(np.diff(wavelengths)),
-                                     BANDWIDTH/nSubfilters, rtol=1e-4)
-
-
-class DcrCorrectionRoundTripTestCase(DcrTestBase):
-    """Test that the catalog this task writes corrects a template as intended.
-
-    The two tasks have to agree on what the stored models mean: one
-    footprint is subtracted from the coadd and the other is shifted by the
-    DCR of the science visit and added in its place. Nothing else
-    constrains that agreement.
-    """
-    def testRoundTripToTemplate(self):
-        recordId, subfilters, cutouts, unshifted = self.makeLookupTables()
-        sourceWeights = {recordId: SUBFILTER_WEIGHTS}
-        coadd, smeared = self.makeCoadd()
-        result = self.task.calculateTemplateResidual(coadd, subfilters, cutouts, unshifted,
-                                                     sourceWeights, AVERAGE_WEIGHTS)
-        refCat = self.task.initialize_dcr_catalog()
-        reference = refCat.addNew()
-        reference.setId(recordId)
-        reference["base_SdssCentroid_x"], reference["base_SdssCentroid_y"] = self.center
-        catalog = self.task.make_dcr_catalog(refCat, subfilters, result.fluxLookupTable,
-                                             result.templateFootprints, result.coaddFootprints,
-                                             AVERAGE_WEIGHTS, EFFECTIVE_WAVELENGTH, BANDWIDTH)
-
-        # The corrected source should differ from its appearance in the science
-        # visit only by the difference that the average source has, which is
-        # what the PSF-matching kernel will correct.
-        scienceVisitInfo = makeVisitInfo(40., 100.)
-        averageSmeared = np.mean([self.smear(visitInfo, AVERAGE_WEIGHTS)
-                                  for visitInfo in self.visitInfos.values()], axis=0)
-        truth = SOURCE_FLUX*(self.smear(scienceVisitInfo) + averageSmeared
-                             - self.smear(scienceVisitInfo, AVERAGE_WEIGHTS))
-        config = GetTemplateConfig()
-        config.useDcrCorrection = True
-        template = afwImage.ExposureF(self.bbox)
-        template.image.array[:] = BACKGROUND + smeared
-        template.setWcs(self.wcs)
-        before = template.image.array.copy()
-        GetTemplateTask(config=config).applyDcr(template, scienceVisitInfo, catalog)
-
-        self.assertTrue(np.all(np.isfinite(template.image.array)))
-        self.assertFloatsAlmostEqual(template.image.array.sum(), before.sum(), rtol=1e-4)
-        kernel = self.psf[self.region]
-        kernel = kernel/np.sqrt((kernel**2).sum())
-
-        def residual(image):
-            difference = (image - BACKGROUND - truth)[self.region]
-            return np.abs(ndimage.correlate(difference, kernel, mode="constant")).max()/SOURCE_FLUX
-
-        self.assertLess(residual(template.image.array), residual(before)/100)
+    def testCombineVisitWeights(self):
+        """The typical offset of the fit sources is removed from them."""
+        expected = [[0.4, 0.3, 0.3], [0.3, 0.4, 0.3], [0.2, 0.3, 0.5]]
+        offset = np.array([0.05, 0.02, -0.07])
+        special = np.array([0.1, 0., -0.1])
+        fitted = [self.makeSource(weights) for weights in expected]
+        for source, change in zip(fitted, (0., 0., special)):
+            # The total flux of each visit should not matter.
+            source.visitWeights = [total*(source.weights + offset + change) for total in (0.9, 1., 1.1)]
+        notFit = self.makeSource([0.5, 0.2, 0.3], doFit=False)
+        tooFew = self.makeSource([0.5, 0.2, 0.3])
+        tooFew.visitWeights = [np.array([0., 0., 1.])]*(self.config.minNVisits - 1)
+        self.task.combine_visit_weights(fitted + [notFit, tooFew])
+        for source, weights in zip(fitted[:2], expected):
+            self.assertFloatsAlmostEqual(source.weights, np.array(weights), atol=1e-12)
+        self.assertFloatsAlmostEqual(fitted[2].weights, expected[2] + special, atol=1e-12)
+        for source in (notFit, tooFew):
+            self.assertFalse(source.doFit)
+            self.assertFloatsAlmostEqual(source.weights, np.array([0.5, 0.2, 0.3]))
 
 
 class RunTestCase(DcrTestBase):
@@ -906,21 +749,12 @@ class RunTestCase(DcrTestBase):
     The stars are drawn in every warp with the DCR of that visit, so the
     template corrected for a science visit has a known appearance.
     """
-    psfSigma = 2.
-
     def setUp(self):
         super().setUp()
         self.bbox = geom.Box2I(geom.Point2I(1000, 2000), geom.Extent2I(300, 300))
-        self.wcs = makeSkyWcs(geom.Point2D(self.bbox.getCenter()), geom.SpherePoint(0*degrees, 0*degrees),
-                              np.array([[-PIXEL_SCALE/3600, 0], [0, PIXEL_SCALE/3600]]))
-        self.visitInfos = {100 + index: makeVisitInfo(elevation, hourAngle)
-                           for index, (elevation, hourAngle)
-                           in enumerate((elevation, hourAngle)
-                                        for elevation in (65., 50., 40.)
-                                        for hourAngle in (20., 70., 100.))}
         self.throughput = makeThroughput()
         locus = calculate_locus_weights(self.throughput, EFFECTIVE_WAVELENGTH, BANDWIDTH, 3)
-        self.averageWeights = interpolate_weights(CalculateDcrCorrectionConfig().averageColor, *locus)
+        self.averageWeights = interpolate_weights(self.config.averageColor, *locus)
         # A grid of stars with a range of colors. The spectrum of the last one
         # is not that of a normal star.
         self.stars = []
@@ -931,107 +765,139 @@ class RunTestCase(DcrTestBase):
                 weights = weights + np.array([0.08, -0.02, -0.06])
             self.stars.append({"id": index + 1, "color": color, "weights": weights, "flux": 2e4,
                                "x": 1050.3 + 95*(index % 3), "y": 2050.8 + 95*(index//3)})
+        self.scienceVisitInfo = makeVisitInfo(38., 110.)
 
     def drawStars(self, visitInfo, weights=None):
         """The image of every star in one visit."""
-        shifts = calculateDcr(visitInfo, self.wcs, EFFECTIVE_WAVELENGTH, BANDWIDTH, 3)
-        yy, xx = np.mgrid[self.bbox.getBeginY():self.bbox.getEndY(),
-                          self.bbox.getBeginX():self.bbox.getEndX()]
-        image = np.zeros(xx.shape)
-        for star in self.stars:
-            for (dy, dx), weight in zip(shifts, star["weights"] if weights is None else weights):
-                radius2 = (xx - star["x"] - dx)**2 + (yy - star["y"] - dy)**2
-                image += star["flux"]*weight*np.exp(-radius2/(2*self.psfSigma**2))
-        return image/(2*np.pi*self.psfSigma**2)
+        shifts = self.dcrShift(visitInfo)
+        return sum(star["flux"]*self.drawStar(self.bbox, star["x"], star["y"], shifts,
+                                              star["weights"] if weights is None else weights)
+                   for star in self.stars)
 
-    def makeExposure(self, image, visitInfo=None):
-        exposure = afwImage.ExposureF(self.bbox, self.wcs)
-        exposure.image.array[:] = image
-        exposure.variance.array[:] = 1.
-        exposure.setPsf(afwDet.GaussianPsf(25, 25, self.psfSigma))
-        if visitInfo is not None:
-            exposure.info.setVisitInfo(visitInfo)
-        exposure.metadata["BUNIT"] = "nJy"
-        return exposure
+    def makeWarps(self):
+        return {visit: self.makeWarp(visitInfo, self.drawStars(visitInfo))
+                for visit, visitInfo in self.visitInfos.items()}
 
-    def runTask(self):
-        warps = [pipeBase.InMemoryDatasetHandle(self.makeExposure(self.drawStars(visitInfo), visitInfo),
-                                                dataId={"visit": visit}, copy=False)
-                 for visit, visitInfo in self.visitInfos.items()]
-        self.before = np.mean([warp.get().image.array for warp in warps], axis=0)
-        coadd = self.makeExposure(self.before)
-        schema = afwTable.ExposureTable.makeMinimalSchema()
-        schema.addField("visit", type=np.int64, doc="Visit identifier.")
-        schema.addField("weight", type=np.float64, doc="Coadd weight of the visit.")
-        ccds = afwTable.ExposureCatalog(schema)
-        for visit, visitInfo in self.visitInfos.items():
-            record = ccds.addNew()
-            record["visit"] = visit
-            record["weight"] = 2.
-            record.setVisitInfo(visitInfo)
-        coadd.info.setCoaddInputs(afwImage.CoaddInputs(afwTable.ExposureCatalog(schema), ccds))
-
+    def runTask(self, warps, missingWarps=(), withColors=True):
+        """Run the task on the coadd of some warps."""
+        self.before = np.average([warp.image.array for warp in warps.values()], axis=0,
+                                 weights=[getCoaddWeight(visit) for visit in warps])
         # Measure the centroids from the coadd, as a real catalog would.
         sources = []
         yy, xx = np.mgrid[-15:16, -15:16]
+        padded = np.pad(self.before, 20)
         for star in self.stars:
             x, y = round(star["x"]), round(star["y"])
-            stamp = self.before[y - 15 - self.bbox.getBeginY():y + 16 - self.bbox.getBeginY(),
-                                x - 15 - self.bbox.getBeginX():x + 16 - self.bbox.getBeginX()]
-            sources.append({"id": star["id"], "snr": 1000., "calibFlux": star["flux"],
-                            "x": x + np.sum(stamp*xx)/np.sum(stamp),
-                            "y": y + np.sum(stamp*yy)/np.sum(stamp)})
+            iy, ix = y - self.bbox.getBeginY() + 20, x - self.bbox.getBeginX() + 20
+            stamp = padded[iy - 15:iy + 16, ix - 15:ix + 16]
+            sources.append({"id": star["id"], "snr": 1000., "flux": star["flux"],
+                            "x": x + np.sum(stamp*xx)/np.sum(stamp), "y": y + np.sum(stamp*yy)/np.sum(stamp)})
         color = np.array([star["color"] for star in self.stars])
         objectTable = Table({"objectId": [star["id"] for star in self.stars],
                              "g_psfFlux": np.full(len(color), 100.), "g_psfFluxErr": np.ones(len(color)),
                              "i_psfFlux": 100.*10**(0.4*color), "i_psfFluxErr": np.ones(len(color))})
-        config = CalculateDcrCorrectionConfig()
-        # The Gaussian PSF does not include the DCR that the task expects.
-        config.bad_psf_threshold = 1.
-        return CalculateDcrCorrectionTask(config=config).run(
-            warpRefList=warps, templateCoadd=coadd, objectCatalog=self.makeObjectCatalog(sources),
+        return self.task.run(
+            warpRefList=[pipeBase.InMemoryDatasetHandle(warp, dataId={"visit": visit}, copy=False)
+                         for visit, warp in warps.items() if visit not in missingWarps],
+            templateCoadd=self.makeCoadd(self.before), objectCatalog=self.makeObjectCatalog(sources),
             effectiveWavelength=EFFECTIVE_WAVELENGTH, bandwidth=BANDWIDTH, bbox=self.bbox,
-            throughput=self.throughput, objectTable=objectTable)
+            throughput=self.throughput, objectTable=objectTable if withColors else None)
 
-    def catalogWeights(self, catalog):
-        return {record.getId(): np.array([record[f"subfilterWeight_{subfilter}"] for subfilter in range(3)])
-                for record in catalog}
+    def residuals(self, catalog):
+        """The largest residual of each star in the difference between a
+        template and the science image, as a fraction of its peak, before and
+        after the correction.
 
-    def residuals(self, catalog, visitInfo):
-        """The largest residual of each star in a corrected template, as a
-        fraction of its peak, after the change that an average star needs.
+        The matching kernel is the one that turns the average star in the
+        template into the average star in the science image. Rather than solve
+        for it, convolve each image with the average star of the other.
         """
         config = GetTemplateConfig()
         config.useDcrCorrection = True
-        template = self.makeExposure(self.before)
-        GetTemplateTask(config=config).applyDcr(template, visitInfo, catalog)
-        average = np.mean([self.drawStars(info, self.averageWeights) for info in self.visitInfos.values()],
-                          axis=0)
-        truth = self.drawStars(visitInfo) - self.drawStars(visitInfo, self.averageWeights) + average
-
-        def peaks(image):
-            result = []
+        template = self.makeCoadd(self.before)
+        GetTemplateTask(config=config).applyDcr(template, self.scienceVisitInfo, catalog)
+        coaddPsf = np.average([self.makePsf(visitInfo).computeKernelImage(self.center).array
+                               for visitInfo in self.visitInfos.values()], axis=0,
+                              weights=[getCoaddWeight(visit) for visit in self.visitInfos])
+        sciencePsf = self.makePsf(self.scienceVisitInfo).computeKernelImage(self.center).array
+        science = signal.fftconvolve(self.drawStars(self.scienceVisitInfo), coaddPsf, mode="same")
+        result = []
+        for image in (self.before, template.image.array):
+            difference = science - signal.fftconvolve(image, sciencePsf, mode="same")
+            peaks = []
             for star in self.stars:
                 x, y = round(star["x"]) - self.bbox.getBeginX(), round(star["y"]) - self.bbox.getBeginY()
-                region = (slice(y - 10, y + 11), slice(x - 10, x + 11))
-                result.append(np.abs(image - truth)[region].max()/truth[region].max())
-            return np.array(result)
-
-        return peaks(self.before), peaks(template.image.array)
+                region = (slice(max(y - 10, 0), y + 11), slice(max(x - 10, 0), x + 11))
+                peaks.append(np.abs(difference)[region].max()/science[region].max())
+            result.append(np.array(peaks))
+        return result
 
     def testRun(self):
-        catalog = self.runTask().dcrCorrectionCatalog
-        self.assertEqual(len(catalog), 2*len(self.stars))
-        weights = self.catalogWeights(catalog)
-        for star in self.stars[:-1]:
+        result = self.runTask(self.makeWarps())
+        catalog = result.dcrCorrectionCatalog
+        self.assertEqual(sorted(record.getId() for record in catalog),
+                         sorted(2*[star["id"] for star in self.stars]))
+        for star in self.stars:
+            unshifted, smeared = [record for record in catalog if record.getId() == star["id"]]
             with self.subTest(color=star["color"]):
-                self.assertFloatsAlmostEqual(weights[star["id"]], star["weights"], atol=0.02)
-        before, after = self.residuals(catalog, makeVisitInfo(38., 110.))
+                self.assertFalse(unshifted["isCoaddModel"])
+                self.assertTrue(smeared["isCoaddModel"])
+                self.assertEqual(unshifted.getFootprint().getBBox(), smeared.getFootprint().getBBox())
+                self.assertFloatsAlmostEqual(unshifted["modelFlux"], star["flux"], rtol=1e-6)
+                for record in (unshifted, smeared):
+                    weights = np.array([record[f"subfilterWeight_{subfilter}"] for subfilter in range(3)])
+                    self.assertFloatsAlmostEqual(np.sum(weights), 1., atol=1e-6)
+                    if star is not self.stars[-1]:
+                        self.assertFloatsAlmostEqual(weights, star["weights"], atol=0.002)
+                        self.assertFloatsAlmostEqual(record.getX(), star["x"], atol=0.01)
+                        self.assertFloatsAlmostEqual(record.getY(), star["y"], atol=0.01)
+                    average = [record[f"averageWeight_{subfilter}"] for subfilter in range(3)]
+                    self.assertFloatsAlmostEqual(np.array(average), self.averageWeights, rtol=1e-6)
+                    wavelengths = [record[f"subfilterWavelength_{subfilter}"] for subfilter in range(3)]
+                    self.assertFloatsAlmostEqual(np.mean(wavelengths), EFFECTIVE_WAVELENGTH, rtol=1e-6)
+                    self.assertFloatsAlmostEqual(np.diff(wavelengths), BANDWIDTH/3, rtol=1e-4)
+
+        before, after = self.residuals(catalog)
         self.assertGreater(before.max(), 0.05)
-        self.assertLess(after[:-1].max(), 0.01)
+        self.assertLess(after[:-1].max(), 0.002)
         # The weights expected from the color of the unusual star are wrong,
         # and would leave more than half of its residual.
         self.assertLess(after[-1], before[-1]/2)
+
+        # The residual coadd has all of the stars subtracted.
+        self.assertLess(np.abs(result.dcrResidual.image.array).max(), 0.02*self.before.max())
+
+    def testRunProblemInputs(self):
+        """Problems with single visits or sources do not affect the others."""
+        # The model of one star extends past the edge of the patch.
+        self.stars[3]["x"] = 1010.4
+        # A visit without weather measurements still has nearly the same DCR.
+        self.visitInfos[103] = self.visitInfos[103].copyWith(weather=afwCoord.Weather(np.nan, np.nan, np.nan))
+        warps = self.makeWarps()
+        # One star is saturated in one visit, and brighter in another.
+        warps[104].mask.array[45:55, 45:55] |= warps[104].mask.getPlaneBitMask("SAT")
+        star = self.stars[0]
+        warps[105].image.array += star["flux"]*self.drawStar(
+            self.bbox, star["x"], star["y"], self.dcrShift(self.visitInfos[105]), star["weights"])
+        with self.assertNoLogs("lsst.calculateDcrCorrection", level="WARNING"):
+            catalog = self.runTask(warps).dcrCorrectionCatalog
+        self.assertEqual(len(catalog), 2*len(self.stars))
+        before, after = self.residuals(catalog)
+        # The star that varied is not expected to match.
+        self.assertLess(after[1:-1].max(), 0.002)
+        self.assertGreater(before[1:-1].max(), 0.05)
+
+    def testRunMissingWarp(self):
+        """A visit of the coadd with no usable warp is reported."""
+        warps = self.makeWarps()
+        with self.assertLogs("lsst.calculateDcrCorrection", level="WARNING") as logs:
+            self.runTask(warps, missingWarps=[100])
+        self.assertTrue(any("leaves out 1 of the 9 visits" in message for message in logs.output))
+
+        warps[101].info.setVisitInfo(makeVisitInfo(np.nan, 20.))
+        with self.assertLogs("lsst.calculateDcrCorrection", level="WARNING") as logs:
+            self.runTask(warps)
+        self.assertTrue(any("Skipping visit 101" in message for message in logs.output))
 
 
 def setup_module(module):
