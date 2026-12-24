@@ -176,13 +176,19 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
         self.schema.addField("numSubfilters", "F", doc="Number of DCR subfilters.", units="count")
         self.schema.addField("isCoaddModel", "Flag",
                              doc="If set, the footprint of this record is the DCR-smeared model of the"
-                                 " source as it appears in the coadd, which is to be subtracted. If not"
-                                 " set, the footprint is the un-shifted model, which is to be shifted"
-                                 " by the DCR of the science visit and added back. Each source has one"
-                                 " record of each kind, sharing the same id.")
+                                 " source as it appears in the coadd, minus the same model of a source"
+                                 " with the average spectrum, which is to be subtracted. If not set,"
+                                 " the footprint is the un-shifted model, which is to be shifted by the"
+                                 " DCR of the science visit and added back, weighted by the difference"
+                                 " between subfilterWeight and averageWeight. Each source has one record"
+                                 " of each kind, sharing the same id.")
         for subfilter in range(self.config.dcrNumSubfilters):
             self.schema.addField(f"subfilterWeight_{subfilter}", "F",
                                  doc="Fraction of the full band flux attributed to this subfilter.",
+                                 units="count")
+            self.schema.addField(f"averageWeight_{subfilter}", "F",
+                                 doc="Weight of this subfilter for a source with the average spectrum,"
+                                     " whose DCR is left for the PSF-matching kernel to correct.",
                                  units="count")
             self.schema.addField(f"subfilterWavelength_{subfilter}", "F",
                                  doc="Central wavelength of this subfilter.",
@@ -340,6 +346,7 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
         dcrCorrectionCatalog = self.make_dcr_catalog(refCat, dcrFpLookupTable, results.fluxLookupTable,
                                                      results.templateFootprints,
                                                      results.coaddFootprints,
+                                                     results.averageWeights,
                                                      effectiveWavelength, bandwidth)
         return pipeBase.Struct(dcrResidual=results.residual,
                                dcrCorrectionCatalog=dcrCorrectionCatalog)
@@ -457,13 +464,14 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
         return cat
 
     def make_dcr_catalog(self, refCat, dcrFpLookupTable, fluxLookupTable, templateFootprints,
-                         coaddFootprints, effectiveWavelength, bandwidth):
+                         coaddFootprints, averageWeights, effectiveWavelength, bandwidth):
         """Build the output catalog of sub-band fluxes and model footprints.
 
         Each source is written as a pair of records that share the same id: one
         holding the un-shifted model, and one with ``isCoaddModel`` set holding
-        the DCR-smeared model of the source as it appears in the coadd. All of
-        the other columns are identical between the two.
+        the difference between the DCR-smeared models of the source and of the
+        average source in the coadd. All of the other columns are identical
+        between the two.
 
         Parameters
         ----------
@@ -478,7 +486,10 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
                 `lsst.afw.detection.HeavyFootprintF`]
             Un-shifted model of each source, indexed on source id.
         coaddFootprints : `dict` [`int`, `lsst.afw.detection.HeavyFootprintF`]
-            DCR-smeared model of each source, indexed on source id.
+            DCR-smeared model of each source relative to the average source,
+            indexed on source id.
+        averageWeights : `numpy.ndarray`
+            Subfilter weights of a source with the average spectrum.
         effectiveWavelength : `float`
             Effective wavelength of the filter, in nm.
         bandwidth : `float`
@@ -516,6 +527,7 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
 
                 for subfilter in range(self.config.dcrNumSubfilters):
                     src[f'subfilterWeight_{subfilter}'] = model[subfilter]['modelFlux']
+                    src[f'averageWeight_{subfilter}'] = averageWeights[subfilter]
                     src[f'subfilterWavelength_{subfilter}'] = subfilterEffectiveWavelengths[subfilter]
 
         return dcrCorrectionCatalog
@@ -734,6 +746,13 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
         applied, and is the model that must be shifted by the DCR of a science
         visit and added back in its place.
 
+        The correction made with these models is relative to a source with the
+        average weights of all the modeled sources. The PSF-matching kernel of
+        image differencing corrects the DCR that all sources have in common,
+        and has to go on doing so for the sources that are not modeled. If the
+        modeled sources were corrected in full, the kernel would follow them
+        and leave the others worse than before.
+
         Parameters
         ----------
         templateCoadd : `lsst.afw.image.Exposure`
@@ -763,50 +782,63 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
                 Un-shifted model of each source, indexed on source id
                 (`dict` [`int`, `lsst.afw.detection.HeavyFootprintF`]).
             ``coaddFootprints``
-                DCR-smeared model of each source, indexed on source id
+                DCR-smeared model of each source minus that of the average
+                source, indexed on source id
                 (`dict` [`int`, `lsst.afw.detection.HeavyFootprintF`]).
+            ``averageWeights``
+                Subfilter weights of the average source (`numpy.ndarray`).
         """
         inputs = templateCoadd.getInfo().getCoaddInputs()
         weightLookup = {}
         for visit in inputs.ccds['visit']:
             inds = inputs.ccds['visit'] == visit
             weightLookup[visit] = np.mean(inputs.ccds['weight'][inds])
-        scaleLookup = {}
 
-        templateFootprints = {}
-        coaddFootprints = {}
-        fp_ctrl = afwDet.HeavyFootprintCtrl()
-        residual = templateCoadd.clone()
-        fluxLookupTable = {}
+        # Find the weights of every source first, since each correction is made
+        # relative to their average.
+        scaleLookup = {}
         for recId in dcrFpLookupTable:
-            visits = list(dcrFpLookupTable[recId])
-            if not visits:
+            # The subfilter weights are fit per visit, but the sub-band flux of
+            # a source does not vary between visits, so use the same weights
+            # for every visit. Normalizing them to sum to one makes the
+            # correction conserve the flux of the source.
+            scales = [[fp['modelFlux'] for fp in fps] for fps in dcrFpLookupTable[recId].values()]
+            if not scales:
                 continue
-            scales = [[fp['modelFlux'] for fp in dcrFpLookupTable[recId][visit]] for visit in visits]
             recScales = np.median(scales, axis=0)
             scaleSum = np.sum(recScales)
             if not np.isfinite(scaleSum) or scaleSum <= 0:
                 self.log.debug("Subfilter weights for source %d do not sum to a positive value;"
                                " skipping.", recId)
                 continue
-            # The subfilter weights are fit per visit, but the sub-band flux of
-            # a source does not vary between visits, so use the same weights
-            # for every visit. Normalizing them to sum to one makes the
-            # correction conserve the flux of the source.
-            scalesSingle = recScales/scaleSum
+            scaleLookup[recId] = recScales/scaleSum
+        if scaleLookup:
+            averageWeights = np.mean(list(scaleLookup.values()), axis=0)
+        else:
+            averageWeights = np.full(self.config.dcrNumSubfilters, 1/self.config.dcrNumSubfilters)
+        self.log.info("Average subfilter weights of %d sources: %s", len(scaleLookup), averageWeights)
+
+        templateFootprints = {}
+        coaddFootprints = {}
+        fp_ctrl = afwDet.HeavyFootprintCtrl()
+        residual = templateCoadd.clone()
+        fluxLookupTable = {}
+        for recId, scalesSingle in scaleLookup.items():
+            visits = list(dcrFpLookupTable[recId])
             for visit in visits:
                 for fp, scale in zip(dcrFpLookupTable[recId][visit], scalesSingle):
                     fp['modelFlux'] = scale
             try:
-                model, unshiftedModel, flux = stack_dcr_footprints(dcrFpLookupTable[recId],
-                                                                   cutoutLookupTable[recId],
-                                                                   unshiftedLookupTable[recId],
-                                                                   weightLookup
-                                                                   )
+                model, averageModel, unshiftedModel, flux = stack_dcr_footprints(
+                    dcrFpLookupTable[recId],
+                    cutoutLookupTable[recId],
+                    unshiftedLookupTable[recId],
+                    weightLookup,
+                    averageWeights,
+                )
             except RuntimeError:
                 continue
             fluxLookupTable[recId] = flux
-            scaleLookup[recId] = scalesSingle
             # The bbox and centroid are the same for every visit, since they
             # are both set from the reference catalog.
             refVisit = visits[0]
@@ -820,16 +852,18 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
             foot.addPeak(xc, yc, flux)
             # Store both models. The DCR-smeared one is subtracted from the
             # coadd, and the un-shifted one is shifted by the DCR of the
-            # science visit and added back in its place.
+            # science visit and added back in its place. Both leave the average
+            # source as it is.
             model_mi = templateCoadd[bbox].maskedImage.clone()
             model_mi.image.array = unshiftedModel
             templateFootprints[recId] = afwDet.HeavyFootprintF(foot, model_mi, fp_ctrl)
-            model_mi.image.array = model
+            model_mi.image.array = model - averageModel
             coaddFootprints[recId] = afwDet.HeavyFootprintF(foot, model_mi, fp_ctrl)
         return pipeBase.Struct(residual=residual,
                                fluxLookupTable=fluxLookupTable,
                                templateFootprints=templateFootprints,
                                coaddFootprints=coaddFootprints,
+                               averageWeights=averageWeights,
                                )
 
 
@@ -860,7 +894,7 @@ def fit_footprints(model, image):
     return np.sum(xCentered*yCentered)/np.sum(yCentered*yCentered)
 
 
-def stack_dcr_footprints(dcrFootprints, cutouts, unshifted, weightLookup):
+def stack_dcr_footprints(dcrFootprints, cutouts, unshifted, weightLookup, averageWeights):
     """Stack the per-visit models of one source over all of its visits.
 
     Parameters
@@ -875,12 +909,17 @@ def stack_dcr_footprints(dcrFootprints, cutouts, unshifted, weightLookup):
         shifted models.
     weightLookup : `dict` [`int`, `float`]
         Coadd weight of each visit.
+    averageWeights : `numpy.ndarray`
+        Subfilter weights of a source with the average spectrum.
 
     Returns
     -------
     model : `numpy.ndarray`
         The DCR-smeared model, matching the appearance of the source in the
         coadd.
+    averageModel : `numpy.ndarray`
+        The DCR-smeared model that the source would have if its subfilter
+        weights were ``averageWeights``.
     unshiftedModel : `numpy.ndarray`
         The same stack with no DCR shift applied.
     flux : `float`
@@ -892,6 +931,7 @@ def stack_dcr_footprints(dcrFootprints, cutouts, unshifted, weightLookup):
         If none of the visits are present in ``weightLookup``.
     """
     models = []
+    averageModels = []
     unshiftedModels = []
     weights = []
     bbox = None
@@ -907,9 +947,11 @@ def stack_dcr_footprints(dcrFootprints, cutouts, unshifted, weightLookup):
         dcrFPs = dcrFootprints[visit]
         # dcrFPs is a list of the shifted footprints for all subfilters.
         # Stack each and weight with the fitted subfilter fraction.
-        stack = [dcrFp.getFootprint().extractImage(bbox=bbox, fill=0).array*dcrFp['modelFlux']
-                 for dcrFp in dcrFPs]
-        models.append(np.sum(stack, axis=0)*flux*weight)
+        subfilterModels = np.array([dcrFp.getFootprint().extractImage(bbox=bbox, fill=0).array
+                                    for dcrFp in dcrFPs])
+        scales = [dcrFp['modelFlux'] for dcrFp in dcrFPs]
+        models.append(np.tensordot(scales, subfilterModels, axes=1)*flux*weight)
+        averageModels.append(np.tensordot(averageWeights, subfilterModels, axes=1)*flux*weight)
         # The un-shifted model is built on the same bbox, so that the two
         # stacks are pixel matched and can be used interchangeably.
         unshiftedVisit = unshifted[visit]
@@ -925,6 +967,7 @@ def stack_dcr_footprints(dcrFootprints, cutouts, unshifted, weightLookup):
         raise RuntimeError(f"The coadd weights of the visits of this source sum to {weightSum}, so the "
                            "models cannot be normalized.")
     return (np.sum(models, axis=0)/weightSum,
+            np.sum(averageModels, axis=0)/weightSum,
             np.sum(unshiftedModels, axis=0)/weightSum,
             np.sum(fluxes)/weightSum)
 

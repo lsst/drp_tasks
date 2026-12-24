@@ -44,7 +44,6 @@ from lsst.drp.tasks.calculate_dcr_correction import (
     CalculateDcrCorrectionConfig,
     CalculateDcrCorrectionTask,
     fit_footprints,
-    getPsfMajorMinorAxes,
     stack_dcr_footprints,
 )
 
@@ -53,6 +52,9 @@ from lsst.drp.tasks.calculate_dcr_correction import (
 EFFECTIVE_WAVELENGTH = 476.31
 BANDWIDTH = 552. - 405.
 SUBFILTER_WEIGHTS = np.array([0.45, 0.33, 0.22])
+# A second, redder source, so that the average differs from the first one.
+RED_WEIGHTS = np.array([0.25, 0.35, 0.40])
+AVERAGE_WEIGHTS = (SUBFILTER_WEIGHTS + RED_WEIGHTS)/2
 SOURCE_FLUX = 1000.
 PIXEL_SCALE = 0.2  # arcseconds/pixel
 PSF_SIGMA = 1.5  # pixels
@@ -134,10 +136,10 @@ class DcrTestBase(lsst.utils.tests.TestCase):
         return calculateDcr(visitInfo, self.wcs, EFFECTIVE_WAVELENGTH, BANDWIDTH,
                             self.config.dcrNumSubfilters)
 
-    def smear(self, visitInfo):
+    def smear(self, visitInfo, weights=SUBFILTER_WEIGHTS):
         """The unit-flux appearance of the source in one visit."""
         return sum(weight*ndimage.shift(self.psf, shift)
-                   for weight, shift in zip(SUBFILTER_WEIGHTS, self.dcrShift(visitInfo)))
+                   for weight, shift in zip(weights, self.dcrShift(visitInfo)))
 
     def makeWarp(self, visitInfo=None, bunit="nJy", allNaN=False, psfSize=25, psfSigma=PSF_SIGMA):
         warp = afwImage.ExposureF(self.bbox)
@@ -156,14 +158,13 @@ class DcrTestBase(lsst.utils.tests.TestCase):
         maskedImage.image.array[:] = array
         return afwDet.HeavyFootprintF(afwDet.Footprint(SpanSet(bbox)), maskedImage)
 
-    def makeLookupTables(self, weights=SUBFILTER_WEIGHTS, visits=None):
+    def makeLookupTables(self, weights=SUBFILTER_WEIGHTS, visits=None, recordId=7):
         """Build the per-visit models `calculateTemplateResidual` consumes.
 
         The subfilter and un-shifted models hold the PSF normalized to unit
         flux; the flux of the source comes from the cutout's ``modelFlux``.
         """
         visits = list(self.visitInfos) if visits is None else visits
-        recordId = 7
         tempCat = self.task.initialize_dcr_catalog()
         subfilters, cutouts, unshifted = {recordId: {}}, {recordId: {}}, {recordId: {}}
         for visit in visits:
@@ -500,12 +501,15 @@ class StackAndCatalogTestCase(DcrTestBase):
         """
         recordId, subfilters, cutouts, unshifted = self.makeLookupTables()
         weights = {visit: 1. for visit in self.visitInfos}
-        model, unshiftedModel, flux = stack_dcr_footprints(subfilters[recordId], cutouts[recordId],
-                                                           unshifted[recordId], weights)
+        model, averageModel, unshiftedModel, flux = stack_dcr_footprints(
+            subfilters[recordId], cutouts[recordId], unshifted[recordId], weights, AVERAGE_WEIGHTS)
         self.assertFloatsAlmostEqual(flux, SOURCE_FLUX, rtol=1e-6)
         expectedSmeared = SOURCE_FLUX*np.mean(
             [self.smear(self.visitInfos[visit]) for visit in self.visitInfos], axis=0)
         self.assertFloatsAlmostEqual(model, expectedSmeared[self.region], atol=1e-4)
+        expectedAverage = SOURCE_FLUX*np.mean(
+            [self.smear(visitInfo, AVERAGE_WEIGHTS) for visitInfo in self.visitInfos.values()], axis=0)
+        self.assertFloatsAlmostEqual(averageModel, expectedAverage[self.region], atol=1e-4)
         self.assertFloatsAlmostEqual(unshiftedModel, SOURCE_FLUX*self.psf[self.region], atol=1e-4)
         # The two models must differ, or the correction would be a no-op.
         self.assertGreater(np.abs(model - unshiftedModel).max(), 0.1)
@@ -520,7 +524,7 @@ class StackAndCatalogTestCase(DcrTestBase):
             with self.subTest(case=label):
                 with self.assertRaises(RuntimeError):
                     stack_dcr_footprints(subfilters[recordId], cutouts[recordId],
-                                         unshifted[recordId], weights)
+                                         unshifted[recordId], weights, AVERAGE_WEIGHTS)
 
     def testStackShapeMismatch(self):
         """An un-shifted model on a different grid is an error, not a
@@ -531,10 +535,15 @@ class StackAndCatalogTestCase(DcrTestBase):
         unshifted[recordId][visit] = np.zeros((4, 4))
         with self.assertRaises(RuntimeError):
             stack_dcr_footprints(subfilters[recordId], cutouts[recordId], unshifted[recordId],
-                                 {visit: 1. for visit in self.visitInfos})
+                                 {visit: 1. for visit in self.visitInfos}, AVERAGE_WEIGHTS)
 
-    def runTemplateResidual(self, weights=SUBFILTER_WEIGHTS):
+    def runTemplateResidual(self, weights=SUBFILTER_WEIGHTS, extraWeights=None):
+        """Model one source, and optionally a second one with other weights."""
         recordId, subfilters, cutouts, unshifted = self.makeLookupTables(weights=weights)
+        if extraWeights is not None:
+            _, *extra = self.makeLookupTables(weights=extraWeights, recordId=recordId + 1)
+            for table, extraTable in zip((subfilters, cutouts, unshifted), extra):
+                table.update(extraTable)
         coadd, smeared = self.makeCoadd()
         result = self.task.calculateTemplateResidual(coadd, subfilters, cutouts, unshifted)
         return recordId, subfilters, smeared, result
@@ -547,16 +556,23 @@ class StackAndCatalogTestCase(DcrTestBase):
         self.assertGreater(smeared.max(), 1.)
 
     def testBothModelsStored(self):
-        """A smeared and an un-shifted model are stored for every source."""
-        recordId, _, _, result = self.runTemplateResidual()
-        self.assertEqual(set(result.templateFootprints), {recordId})
-        self.assertEqual(set(result.coaddFootprints), {recordId})
+        """An un-shifted model, and a smeared model relative to the average
+        source, are stored for every source.
+        """
+        recordId, _, _, result = self.runTemplateResidual(extraWeights=RED_WEIGHTS)
+        self.assertEqual(set(result.templateFootprints), {recordId, recordId + 1})
+        self.assertEqual(set(result.coaddFootprints), {recordId, recordId + 1})
+        self.assertFloatsAlmostEqual(result.averageWeights, AVERAGE_WEIGHTS, rtol=1e-6)
         unshifted = result.templateFootprints[recordId].extractImage(fill=0.).array
-        smeared = result.coaddFootprints[recordId].extractImage(fill=0.).array
-        self.assertGreater(np.abs(smeared - unshifted).max(), 0.1)
-        # The un-shifted model is the more compact of the two, since it has no
-        # DCR applied.
-        self.assertGreater(unshifted.max(), smeared.max())
+        self.assertFloatsAlmostEqual(unshifted, SOURCE_FLUX*self.psf[self.region], atol=1e-3)
+        relative = result.coaddFootprints[recordId].extractImage(fill=0.).array
+        expected = SOURCE_FLUX*np.mean([self.smear(visitInfo) - self.smear(visitInfo, AVERAGE_WEIGHTS)
+                                        for visitInfo in self.visitInfos.values()], axis=0)
+        self.assertGreater(np.abs(expected).max(), 0.1)
+        self.assertFloatsAlmostEqual(relative, expected[self.region], atol=1e-3)
+        # The two sources are equally far from their average on opposite sides.
+        other = result.coaddFootprints[recordId + 1].extractImage(fill=0.).array
+        self.assertFloatsAlmostEqual(relative, -other, atol=1e-3)
 
     def testWeightsNormalized(self):
         """The subfilter weights are normalized to sum to one, so that the
@@ -580,22 +596,24 @@ class StackAndCatalogTestCase(DcrTestBase):
 
     def testMakeDcrCatalogPairsRecords(self):
         """Each source is written as a pair of records sharing an id."""
-        recordId, subfilters, _, result = self.runTemplateResidual()
+        recordId, subfilters, _, result = self.runTemplateResidual(extraWeights=RED_WEIGHTS)
         refCat = self.task.initialize_dcr_catalog()
         reference = refCat.addNew()
         reference.setId(recordId)
         reference["base_SdssCentroid_x"], reference["base_SdssCentroid_y"] = self.center
         catalog = self.task.make_dcr_catalog(refCat, subfilters, result.fluxLookupTable,
                                              result.templateFootprints, result.coaddFootprints,
-                                             EFFECTIVE_WAVELENGTH, BANDWIDTH)
+                                             result.averageWeights, EFFECTIVE_WAVELENGTH, BANDWIDTH)
         self.assertEqual(len(catalog), 2)
         self.assertEqual({record.getId() for record in catalog}, {recordId})
         self.assertEqual(sorted(bool(record["isCoaddModel"]) for record in catalog), [False, True])
         # Everything except the footprint is the same in both records.
         first, second = catalog
         for subfilter in range(self.config.dcrNumSubfilters):
-            name = f"subfilterWeight_{subfilter}"
-            self.assertEqual(first[name], second[name])
+            for name in (f"subfilterWeight_{subfilter}", f"averageWeight_{subfilter}"):
+                self.assertEqual(first[name], second[name])
+            self.assertFloatsAlmostEqual(first[f"averageWeight_{subfilter}"],
+                                         AVERAGE_WEIGHTS[subfilter], rtol=1e-6)
         self.assertEqual(first["modelFlux"], second["modelFlux"])
         self.assertEqual(first.getFootprint().getBBox(), second.getFootprint().getBBox())
 
@@ -607,7 +625,7 @@ class StackAndCatalogTestCase(DcrTestBase):
         reference.setId(recordId)
         catalog = self.task.make_dcr_catalog(refCat, subfilters, result.fluxLookupTable,
                                              result.templateFootprints, result.coaddFootprints,
-                                             EFFECTIVE_WAVELENGTH, BANDWIDTH)
+                                             result.averageWeights, EFFECTIVE_WAVELENGTH, BANDWIDTH)
         nSubfilters = self.config.dcrNumSubfilters
         wavelengths = [catalog[0][f"subfilterWavelength_{index}"] for index in range(nSubfilters)]
         self.assertFloatsAlmostEqual(np.mean(wavelengths), EFFECTIVE_WAVELENGTH, rtol=1e-5)
@@ -625,6 +643,11 @@ class DcrCorrectionRoundTripTestCase(DcrTestBase):
     """
     def testRoundTripToTemplate(self):
         recordId, subfilters, cutouts, unshifted = self.makeLookupTables()
+        # Model a second source to make the average differ from the first one,
+        # but only write the first one to the catalog.
+        _, *extra = self.makeLookupTables(weights=RED_WEIGHTS, recordId=recordId + 1)
+        for table, extraTable in zip((subfilters, cutouts, unshifted), extra):
+            table.update(extraTable)
         coadd, smeared = self.makeCoadd()
         result = self.task.calculateTemplateResidual(coadd, subfilters, cutouts, unshifted)
         refCat = self.task.initialize_dcr_catalog()
@@ -633,10 +656,16 @@ class DcrCorrectionRoundTripTestCase(DcrTestBase):
         reference["base_SdssCentroid_x"], reference["base_SdssCentroid_y"] = self.center
         catalog = self.task.make_dcr_catalog(refCat, subfilters, result.fluxLookupTable,
                                              result.templateFootprints, result.coaddFootprints,
-                                             EFFECTIVE_WAVELENGTH, BANDWIDTH)
+                                             result.averageWeights, EFFECTIVE_WAVELENGTH, BANDWIDTH)
 
+        # The corrected source should differ from its appearance in the science
+        # visit only by the difference that the average source has, which is
+        # what the PSF-matching kernel will correct.
         scienceVisitInfo = makeVisitInfo(40., 100.)
-        truth = SOURCE_FLUX*self.smear(scienceVisitInfo)
+        averageSmeared = np.mean([self.smear(visitInfo, AVERAGE_WEIGHTS)
+                                  for visitInfo in self.visitInfos.values()], axis=0)
+        truth = SOURCE_FLUX*(self.smear(scienceVisitInfo) + averageSmeared
+                             - self.smear(scienceVisitInfo, AVERAGE_WEIGHTS))
         config = GetTemplateConfig()
         config.useDcrCorrection = True
         template = afwImage.ExposureF(self.bbox)
