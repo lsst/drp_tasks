@@ -25,7 +25,7 @@ import os
 import astropy.units as u
 from astropy.table import Table
 import numpy as np
-from scipy.optimize import least_squares
+from scipy.optimize import lsq_linear
 from scipy.signal.windows import tukey
 from scipy.spatial import KDTree
 
@@ -184,10 +184,11 @@ class CalculateDcrCorrectionConfig(pipeBase.PipelineTaskConfig,
     )
     maximumFitSNR = pexConfig.Field(
         dtype=float,
-        doc="Signal to noise to limit the pixels to when they are combined with the weights expected"
-            " from the color. Errors in the PSF model and in the position of a source grow with its"
-            " flux, so the pixel noise underestimates the uncertainty of the brightest sources.",
-        default=300,
+        doc="Signal to noise to limit the pixels of each visit to when they are combined with the"
+            " weights expected from the color. Errors in the PSF model and in the position of a source"
+            " grow with its flux, so the pixel noise underestimates the uncertainty of the brightest"
+            " sources. These errors are different in each visit, so the limit is per visit.",
+        default=40,
     )
     maximumNeighborFlux = pexConfig.Field(
         dtype=float,
@@ -269,11 +270,21 @@ class _SourceModel:
     """Sum over visits of the model of the source if all of its flux were in
     each subfilter, multiplied by the coadd weight."""
 
+    normalMatrix: np.ndarray
+    """Sum over visits of the normal equations of the linear fit for the
+    weights and the (y, x) offset of the source."""
+
+    normalVector: np.ndarray
+    """Right hand side of the normal equations."""
+
     coaddWeight: float = 0.
     """Sum of the coadd weights of the visits."""
 
-    visitWeights: list = dataclasses.field(default_factory=list)
-    """Subfilter weights fit in each visit."""
+    nVisits: int = 0
+    """Number of visits in the fit."""
+
+    signalToNoise2: float = 0.
+    """Squared signal to noise of the source, summed over the fit visits."""
 
 
 class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
@@ -482,13 +493,13 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
             visitsUsed.add(visit)
             transfer = calculateDcrTransfer(shifts, averageWeights, self.taper.shape)
             for source in sources:
-                self.add_visit(source, warp, transfer, coaddWeights[visit], len(coaddWeights))
+                self.add_visit(source, warp, transfer, coaddWeights[visit])
         if not visitsUsed:
             raise pipeBase.NoWorkFound("No input warps had usable data and metadata.")
         if len(visitsUsed) < len(coaddWeights):
             self.log.warning("The model leaves out %d of the %d visits in the coadd",
                              len(coaddWeights) - len(visitsUsed), len(coaddWeights))
-        self.combine_visit_weights(sources)
+        self.fit_weights(sources, coaddShift)
 
         # There is nothing to correct for a source that has no color and could
         # not be fit, since the best guess is that it has the average spectrum.
@@ -497,8 +508,8 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
         self.log.info("Modeled the DCR of %d sources from %d visits", len(sources), len(visitsUsed))
         return pipeBase.Struct(
             dcrResidual=self.make_residual(templateCoadd, sources),
-            dcrCorrectionCatalog=self.make_dcr_catalog(sources, averageWeights, effectiveWavelength,
-                                                       bandwidth),
+            dcrCorrectionCatalog=self.make_dcr_catalog(sources, templateCoadd.wcs, averageWeights,
+                                                       effectiveWavelength, bandwidth),
         )
 
     def filter_object_catalog(self, objectCat):
@@ -599,6 +610,7 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
         tree = KDTree(np.stack([neighbors.getX()[good], neighbors.getY()[good]], axis=1).reshape(-1, 2))
 
         size = self.config.footprintSize
+        nParameters = self.config.dcrNumSubfilters + 2
         sources = []
         for record in refCat:
             recId = record.getId()
@@ -628,6 +640,8 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
                 doFit=doFit,
                 unshifted=np.zeros((size, size)),
                 subfilters=np.zeros((self.config.dcrNumSubfilters, size, size)),
+                normalMatrix=np.zeros((nParameters, nParameters)),
+                normalVector=np.zeros(nParameters),
             ))
         self.log.info("Selected %d sources to model, of which %d have a color and %d are fit to the pixels",
                       len(sources), sum(source.hasColor for source in sources),
@@ -714,9 +728,9 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
         cat.defineCentroid(self.centroidName)
         return cat
 
-    def add_visit(self, source, warp, transfer, coaddWeight, nVisits):
-        """Add one visit to the model of a source, and fit its subfilter
-        weights in that visit if it is bright enough.
+    def add_visit(self, source, warp, transfer, coaddWeight):
+        """Add one visit to the model of a source, and to the fit of its
+        subfilter weights if it is bright enough.
 
         Every visit that contributed to the coadd at the source is modeled,
         whether or not its weights can be fit there.
@@ -732,8 +746,6 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
             `lsst.ip.diffim.dcrModel.calculateDcrTransfer`.
         coaddWeight : `float`
             Weight of the visit in the coadd.
-        nVisits : `int`
-            Number of visits in the coadd.
         """
         size = self.config.footprintSize
         center = source.bbox.getMin() + geom.Extent2I(size//2, size//2)
@@ -754,7 +766,7 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
         if source.doFit and warp.getBBox().contains(source.bbox):
             cutout = warp[source.bbox].maskedImage
             if self.is_good_cutout(cutout, unshifted, source.flux):
-                source.visitWeights.append(self.fit_visit_weights(cutout, subfilters, source, nVisits))
+                self.add_to_fit(source, cutout, unshifted, subfilters)
 
     def make_psf_models(self, psf, offset, transfer):
         """Make models of a source with unit flux in one visit.
@@ -786,12 +798,9 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
         stamp = afwImage.ImageD(geom.Box2I(geom.Point2I(-(size//2), -(size//2)), geom.Extent2I(size, size)))
         overlap = stamp.getBBox().clippedTo(psf.getBBox())
         stamp[overlap] = psf[overlap]
-        phase = np.exp(-2j*np.pi*(np.fft.fftfreq(size)[:, np.newaxis]*offset.getY()
-                                  + np.fft.rfftfreq(size)*offset.getX()))
-        transform = np.fft.rfft2(stamp.array*self.taper)*phase
-        shape = (size, size)
-        unshifted = np.fft.irfft2(transform, s=shape)
-        return unshifted, unshifted + np.fft.irfft2(transform*transfer, s=shape)
+        unshifted = shift_images(stamp.array*self.taper, offset.getY(), offset.getX())
+        change = np.fft.irfft2(np.fft.rfft2(unshifted)*transfer, s=unshifted.shape)
+        return unshifted, unshifted + change
 
     def is_good_cutout(self, cutout, unshifted, flux):
         """Check whether the pixels of a source can be fit in one visit.
@@ -820,95 +829,119 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
         visitFlux = fit_footprints(unshifted, cutout.image.array)
         return visitFlux > 0 and 2*abs(visitFlux - flux)/(visitFlux + flux) < 0.5
 
-    def fit_visit_weights(self, cutout, subfilters, source, nVisits):
-        """Fit the fraction of a source's flux belonging to each subfilter in
-        one visit.
+    def add_to_fit(self, source, cutout, unshifted, subfilters):
+        """Add the pixels of one visit to the fit of the subfilter weights of a
+        source.
 
-        A single visit constrains the weights poorly, so the fit is held close
-        to the weights that are expected for the source.
+        The model is linear in the weights and, for small offsets, in the
+        position of the source. The pixels of each visit therefore only need
+        to be added to the normal equations, which are the same size for any
+        number of visits.
 
         Parameters
         ----------
+        source : `_SourceModel`
+            Model of the source, modified in place.
         cutout : `lsst.afw.image.MaskedImage`
             Cutout of the source from the warp.
+        unshifted : `numpy.ndarray`, (footprintSize, footprintSize)
+            Model of the average source with unit flux.
         subfilters : `numpy.ndarray`, (nSubfilters, footprintSize, \
                 footprintSize)
             Model of a source with all of its flux in each subfilter.
-        source : `_SourceModel`
-            Model of the source, with its expected weights.
-        nVisits : `int`
-            Number of visits that the source is fit in. The constraint is
-            divided between them, so that it is counted once for the source.
-
-        Returns
-        -------
-        weights : `numpy.ndarray`, (nSubfilters,)
-            Fraction of the flux of the source in each subfilter.
         """
-        # Use double precision, since `least_squares` calculates derivatives
-        # from steps that are too small for single precision.
-        image = cutout.image.array.astype(float)/source.flux
-        # Use the same noise for every pixel, and increase it for the brightest
-        # sources to limit their signal to noise.
-        signal = np.sqrt(np.sum(np.tensordot(source.weights, subfilters, axes=1)**2))
-        noise = np.hypot(np.sqrt(np.median(cutout.variance.array))/source.flux,
-                         signal*np.sqrt(nVisits)/self.config.maximumFitSNR)
-        priorNoise = source.sigma*np.sqrt(nVisits)
-        taperNorm = np.sum(self.taper**2)
+        gradients = np.gradient(unshifted)
+        # An offset moves the source in the opposite direction to the gradient.
+        columns = np.array([*subfilters, -gradients[0], -gradients[1], cutout.image.array/source.flux])
+        columns = (columns*self.taper).reshape(len(columns), -1)
+        # The background and the flux are different in every visit. Remove both
+        # from the model and the data, which is the same as fitting for them.
+        nuisance = np.stack([self.taper.ravel(), (self.taper*unshifted).ravel()], axis=1)
+        nuisance, _ = np.linalg.qr(nuisance)
+        columns -= (columns @ nuisance) @ nuisance.T
+        inverseVariance = source.flux**2/np.median(cutout.variance.array)
+        normal = columns @ columns.T*inverseVariance
+        source.normalMatrix += normal[:-1, :-1]
+        source.normalVector += normal[:-1, -1]
+        source.nVisits += 1
+        source.signalToNoise2 += np.sum((self.taper*unshifted)**2)*inverseVariance
 
-        def residuals(weights):
-            residual = self.taper*(image - np.tensordot(weights, subfilters, axes=1))
-            # Subtract the best fit constant, to make the fit insensitive to
-            # any background in the cutout.
-            residual -= self.taper*np.sum(self.taper*residual)/taperNorm
-            # The expected weights only constrain the ratios of the subfilters,
-            # and leave the total flux free.
-            return np.concatenate([residual.ravel()/noise,
-                                   (weights - np.sum(weights)*source.weights)/priorNoise])
-        minimum, maximum = self.config.minimumModelFraction, self.config.maximumModelFraction
-        return least_squares(residuals, np.clip(source.weights, minimum, maximum),
-                             bounds=(minimum, maximum)).x
+    def fit_weights(self, sources, coaddShift):
+        """Fit the fraction of the flux of each bright source that belongs to
+        each subfilter.
 
-    def combine_visit_weights(self, sources):
-        """Combine the subfilter weights fit in each visit into one set of
-        weights per source.
-
-        The sub-band flux of a source does not vary between visits, so the same
-        weights are used for every visit.
+        The same weights are fit to every visit, since the spectrum of a source
+        does not vary. The fit is also constrained by the weights expected from
+        the color of the source.
 
         Parameters
         ----------
         sources : `list` [`_SourceModel`]
-            Models of the sources. The ``weights`` of each source that was fit
-            are updated in place. They sum to one, so that the correction
-            conserves the flux of the source. ``doFit`` is set to `False` for
+            Models of the sources. The weights and the position of each source
+            that is fit are updated in place. ``doFit`` is set to `False` for
             sources that did not have enough visits to fit.
+        coaddShift : `numpy.ndarray`, (nSubfilters, 2)
+            Average shift of each subfilter in the coadd in pixels, in numpy
+            (y, x) order.
         """
-        fitWeights = []
-        fitSources = []
         for source in sources:
-            if not source.doFit:
-                continue
-            source.doFit = len(source.visitWeights) >= self.config.minNVisits
-            if source.doFit:
-                weights = np.median(source.visitWeights, axis=0)
-                fitWeights.append(weights/np.sum(weights))
-                fitSources.append(source)
+            source.doFit = source.doFit and source.nVisits >= self.config.minNVisits
+        fitSources = [source for source in sources if source.doFit]
         if not fitSources:
             return
+        changes = np.array([self.solve_weights(source) - source.weights for source in fitSources])
 
         # Most stars follow the relation with color, so the typical difference
         # from it measures what is wrong with the fit of every source. That
         # includes errors in the PSF model, and the color of the stars used for
         # the astrometric solution. It must be removed, since the fit sources
         # would otherwise be inconsistent with those that only use the color.
-        offset = np.median([weights - source.weights for weights, source in zip(fitWeights, fitSources)],
-                           axis=0)
+        offset = np.median(changes, axis=0)
         offset -= np.mean(offset)
         self.log.info("Subtracting the typical offset %s of the weights of %d fit sources",
                       offset, len(fitSources))
-        for weights, source in zip(fitWeights, fitSources):
-            source.weights = weights - offset
+        for source, change in zip(fitSources, changes - offset):
+            source.weights = source.weights + change
+            # The centroid in the coadd has not changed, so the position of the
+            # average source has to.
+            dy, dx = -change @ coaddShift
+            source.position = source.position + geom.Extent2D(dx, dy)
+            source.unshifted = shift_images(source.unshifted, dy, dx)
+            source.subfilters = shift_images(source.subfilters, dy, dx)
+
+    def solve_weights(self, source):
+        """Solve for the subfilter weights of one source.
+
+        Parameters
+        ----------
+        source : `_SourceModel`
+            Model of the source, with its expected weights and the normal
+            equations summed over all visits.
+
+        Returns
+        -------
+        weights : `numpy.ndarray`, (nSubfilters,)
+            Fraction of the flux of the source in each subfilter.
+        """
+        nSubfilters = self.config.dcrNumSubfilters
+        # Limit the signal to noise of the brightest sources in each visit.
+        scale = 1/(1 + source.signalToNoise2/(source.nVisits*self.config.maximumFitSNR**2))
+        matrix = scale*source.normalMatrix
+        vector = scale*source.normalVector
+        # Constrain the difference from the expected weights, and make the sum
+        # of the weights one with a much stronger constraint.
+        matrix[:nSubfilters, :nSubfilters] += np.eye(nSubfilters)/source.sigma**2
+        vector[:nSubfilters] += source.weights/source.sigma**2
+        sumConstraint = 1e4*np.max(np.diag(matrix)[:nSubfilters])
+        matrix[:nSubfilters, :nSubfilters] += sumConstraint
+        vector[:nSubfilters] += sumConstraint
+        # Write the normal equations as an equivalent least squares problem, so
+        # that the weights can be bounded.
+        factor = np.linalg.cholesky(matrix)
+        lower = [self.config.minimumModelFraction]*nSubfilters + [-np.inf]*2
+        upper = [self.config.maximumModelFraction]*nSubfilters + [np.inf]*2
+        weights = lsq_linear(factor.T, np.linalg.solve(factor, vector), bounds=(lower, upper)).x[:nSubfilters]
+        return weights/np.sum(weights)
 
     def make_residual(self, templateCoadd, sources):
         """Subtract the model of every source from the coadd.
@@ -934,7 +967,7 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
             residual.image[overlap] -= model[overlap]
         return residual
 
-    def make_dcr_catalog(self, sources, averageWeights, effectiveWavelength, bandwidth):
+    def make_dcr_catalog(self, sources, wcs, averageWeights, effectiveWavelength, bandwidth):
         """Build the output catalog of sub-band fluxes and model footprints.
 
         Each source is written as a pair of records that share the same id. One
@@ -956,6 +989,8 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
         ----------
         sources : `list` [`_SourceModel`]
             Models of the sources.
+        wcs : `lsst.afw.geom.SkyWcs`
+            WCS of the coadd.
         averageWeights : `numpy.ndarray`
             Subfilter weights of a source with the average spectrum.
         effectiveWavelength : `float`
@@ -981,7 +1016,7 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
                 src['isCoaddModel'] = isCoaddModel
                 src['numSubfilters'] = self.config.dcrNumSubfilters
                 src['modelFlux'] = source.flux
-                src.setCoord(source.record.getCoord())
+                src.setCoord(wcs.pixelToSky(source.position))
                 src['base_SdssCentroid_x'], src['base_SdssCentroid_y'] = source.position
                 maskedImage = afwImage.MaskedImageF(source.bbox)
                 maskedImage.image.array[:] = model*source.flux/source.coaddWeight
@@ -994,6 +1029,26 @@ class CalculateDcrCorrectionTask(pipeBase.PipelineTask):
                     src[f'subfilterWavelength_{subfilter}'] = subfilterEffectiveWavelengths[subfilter]
 
         return dcrCorrectionCatalog
+
+
+def shift_images(images, dy, dx):
+    """Shift images by a fraction of a pixel.
+
+    Parameters
+    ----------
+    images : `numpy.ndarray`, (..., ny, nx)
+        Images to shift, which should be close to zero at their edges.
+    dy, dx : `float`
+        Distance to move the contents of the images, in pixels.
+
+    Returns
+    -------
+    shifted : `numpy.ndarray`, (..., ny, nx)
+        The shifted images.
+    """
+    ny, nx = images.shape[-2:]
+    phase = np.exp(-2j*np.pi*(np.fft.fftfreq(ny)[:, np.newaxis]*dy + np.fft.rfftfreq(nx)*dx))
+    return np.fft.irfft2(np.fft.rfft2(images)*phase, s=(ny, nx))
 
 
 def fit_footprints(model, image):

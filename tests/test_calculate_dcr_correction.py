@@ -206,7 +206,8 @@ class DcrTestBase(lsst.utils.tests.TestCase):
                             bbox=geom.Box2I.makeCenteredBox(position, geom.Extent2I(size, size)),
                             flux=SOURCE_FLUX, weights=np.array(weights), sigma=sigma, hasColor=hasColor,
                             doFit=doFit, unshifted=np.zeros((size, size)),
-                            subfilters=np.zeros((3, size, size)))
+                            subfilters=np.zeros((3, size, size)), normalMatrix=np.zeros((5, 5)),
+                            normalVector=np.zeros(5))
 
     def makeObjectCatalog(self, sources):
         """Build a minimal object catalog.
@@ -607,7 +608,7 @@ class VisitModelTestCase(DcrTestBase):
     def addVisit(self, warp, **kwargs):
         source = self.makeSource(**kwargs)
         transfer = calculateDcrTransfer(self.shifts, AVERAGE_WEIGHTS, source.unshifted.shape)
-        self.task.add_visit(source, warp, transfer, 2., 1)
+        self.task.add_visit(source, warp, transfer, 2.)
         return source
 
     def testPsfModels(self):
@@ -632,7 +633,7 @@ class VisitModelTestCase(DcrTestBase):
         warp.mask[geom.Point2I(x, y)] = warp.mask.getPlaneBitMask("NO_DATA")
         source = self.addVisit(warp)
         self.assertEqual(source.coaddWeight, 0.)
-        self.assertEqual(source.visitWeights, [])
+        self.assertEqual(source.nVisits, 0)
 
     def testUndefinedPsf(self):
         """Neither did a visit that has no PSF there."""
@@ -671,7 +672,7 @@ class VisitModelTestCase(DcrTestBase):
                 modify(warp)
                 source = self.addVisit(warp)
                 self.assertEqual(source.coaddWeight, 2.)
-                self.assertEqual(len(source.visitWeights), int(isGood))
+                self.assertEqual(source.nVisits, int(isGood))
 
     def testNearEdge(self):
         """A source is modeled in full even if part of it is off the patch."""
@@ -681,65 +682,149 @@ class VisitModelTestCase(DcrTestBase):
                                        position=position)
                 self.assertFalse(self.bbox.contains(source.bbox))
                 self.assertFloatsAlmostEqual(source.unshifted.sum(), 2., rtol=1e-3)
-                self.assertEqual(source.visitWeights, [])
+                self.assertEqual(source.nVisits, 0)
 
-    def fitWeights(self, trueWeights, expectedWeights=AVERAGE_WEIGHTS, background=0., **kwargs):
-        # Draw the star from its own model, to test only the fit.
-        source = self.addVisit(self.makeWarp(self.visitInfo), doFit=False)
-        warp = self.makeWarp(self.visitInfo, image=background)
-        warp[source.bbox].image.array += SOURCE_FLUX*np.tensordot(trueWeights, source.subfilters, axes=1)/2.
-        source = self.addVisit(warp, weights=expectedWeights, **kwargs)
-        return source.visitWeights[0]
 
-    def testFitWeights(self):
+class FitWeightsTestCase(DcrTestBase):
+    """Tests of the fit of the subfilter weights of a source to every visit."""
+
+    def fitWeights(self, trueWeights, position=None, fluxes=None, scatter=None, noisyVisit=None, **kwargs):
+        """Fit simulated images of a star.
+
+        Parameters
+        ----------
+        trueWeights : `numpy.ndarray`
+            Subfilter weights of the star.
+        position : `lsst.geom.Point2D`, optional
+            Position to assume for the star.
+        fluxes : `list` [`float`], optional
+            Flux of the star in each visit, relative to the coadd.
+        scatter : `numpy.ndarray`, (nVisits, 2), optional
+            Error of the position of the star in each visit, in pixels.
+        noisyVisit : `int`, optional
+            Visit with a very large variance and the image of another star.
+        **kwargs
+            Properties of the source, for `makeSource`.
+        """
+        fluxes = [1.]*len(self.visitInfos) if fluxes is None else fluxes
+        scatter = np.zeros((len(self.visitInfos), 2)) if scatter is None else scatter
+        source = self.makeSource(position=position, **kwargs)
+        for index, (visit, visitInfo) in enumerate(self.visitInfos.items()):
+            shifts = self.dcrShift(visitInfo)
+            weights = trueWeights if visit != noisyVisit else trueWeights[::-1]
+            star = self.drawStar(self.bbox, *(self.center + geom.Extent2D(*scatter[index])), shifts, weights)
+            # The background of each visit is different as well.
+            warp = self.makeWarp(visitInfo, 5.*index + fluxes[index]*SOURCE_FLUX*star)
+            if visit == noisyVisit:
+                warp.variance.array[:] = 1e6
+            transfer = calculateDcrTransfer(shifts, AVERAGE_WEIGHTS, source.unshifted.shape)
+            self.task.add_visit(source, warp, transfer, 1.)
+        self.assertEqual(source.nVisits, len(self.visitInfos))
+        self.assertFloatsAlmostEqual(source.unshifted.sum(), len(self.visitInfos), rtol=1e-3)
+        return self.task.solve_weights(source)
+
+    def testUncertainExpectedWeights(self):
         """The sub-band flux fractions of a source are recovered if the
         expected weights are very uncertain.
         """
-        self.assertFloatsAlmostEqual(self.fitWeights(SUBFILTER_WEIGHTS), SUBFILTER_WEIGHTS, atol=1e-3)
+        for weights in (AVERAGE_WEIGHTS, SUBFILTER_WEIGHTS):
+            fit = self.fitWeights(weights)
+            self.assertFloatsAlmostEqual(np.sum(fit), 1., atol=1e-10)
+            self.assertFloatsAlmostEqual(fit, weights, atol=0.01)
 
-    def testFitWeightsWithBackground(self):
-        """A constant background is not absorbed into the weights."""
-        self.assertFloatsAlmostEqual(self.fitWeights(SUBFILTER_WEIGHTS, background=5.), SUBFILTER_WEIGHTS,
-                                     atol=1e-3)
+    def testWrongPosition(self):
+        """An error in the position of the source is not mistaken for DCR."""
+        position = self.center + geom.Extent2D(0.1, -0.05)
+        self.assertFloatsAlmostEqual(self.fitWeights(SUBFILTER_WEIGHTS, position=position),
+                                     SUBFILTER_WEIGHTS, atol=0.01)
 
-    def testFitWeightsPrior(self):
+    def testVariableSource(self):
+        """Neither is a change of the flux of the source between visits."""
+        fluxes = [0.9, 1.1, 0.95, 1.2, 1., 0.8, 1.05, 1.1, 0.9]
+        self.assertFloatsAlmostEqual(self.fitWeights(SUBFILTER_WEIGHTS, fluxes=fluxes),
+                                     SUBFILTER_WEIGHTS, atol=0.01)
+
+    def testNoisyVisit(self):
+        """Visits are weighted by their noise."""
+        # This visit has the largest DCR.
+        self.assertFloatsAlmostEqual(self.fitWeights(SUBFILTER_WEIGHTS, noisyVisit=108),
+                                     SUBFILTER_WEIGHTS, atol=0.01)
+
+    def testPositionScatter(self):
+        """The fit does not follow small position errors that are different in
+        every visit, even if there are few visits.
+        """
+        self.visitInfos = dict(list(self.visitInfos.items())[-3:])
+        rng = np.random.default_rng(12)
+        errors = [self.fitWeights(AVERAGE_WEIGHTS, scatter=rng.normal(0, 0.05, (3, 2)),
+                                  sigma=self.config.colorWeightSigma) - AVERAGE_WEIGHTS
+                  for _ in range(20)]
+        self.assertLess(np.std(errors), 0.007)
+
+    def testUncertainty(self):
         """The fit is held closer to the expected weights the less uncertain
         they are.
         """
-        distances = []
-        for sigma in (1e-4, 0.03, 100.):
-            weights = self.fitWeights(SUBFILTER_WEIGHTS, sigma=sigma)
-            distances.append(np.abs(weights/np.sum(weights) - AVERAGE_WEIGHTS).max())
+        distances = [np.abs(self.fitWeights(SUBFILTER_WEIGHTS, sigma=sigma) - AVERAGE_WEIGHTS).max()
+                     for sigma in (1e-4, 0.03, 100.)]
         self.assertLess(distances[0], 1e-3)
         self.assertEqual(distances, sorted(distances))
         self.assertGreater(distances[-1], 0.09)
 
-    def testFitWeightsBounds(self):
+    def testMaximumSignalToNoise(self):
+        """The fit is also held closer if the signal to noise is limited."""
+        weights = self.fitWeights(SUBFILTER_WEIGHTS, sigma=0.03)
+        self.setConfig(maximumFitSNR=1.)
+        limited = self.fitWeights(SUBFILTER_WEIGHTS, sigma=0.03)
+        self.assertLess(np.abs(limited - AVERAGE_WEIGHTS).max(), 0.01)
+        self.assertGreater(np.abs(weights - AVERAGE_WEIGHTS).max(), 0.01)
+
+    def testBounds(self):
         """The fit stays inside the configured bounds."""
         self.setConfig(minimumModelFraction=0.1, maximumModelFraction=0.7)
         weights = self.fitWeights(np.array([0.9, 0.05, 0.05]))
-        self.assertGreaterEqual(weights.min(), 0.1 - 1e-9)
-        self.assertLessEqual(weights.max(), 0.7 + 1e-9)
+        self.assertGreaterEqual(weights.min(), 0.1 - 1e-4)
+        self.assertLessEqual(weights.max(), 0.7 + 1e-4)
 
-    def testCombineVisitWeights(self):
+    def testTypicalOffset(self):
         """The typical offset of the fit sources is removed from them."""
-        expected = [[0.4, 0.3, 0.3], [0.3, 0.4, 0.3], [0.2, 0.3, 0.5]]
+        expected = np.array([[0.4, 0.3, 0.3], [0.3, 0.4, 0.3], [0.2, 0.3, 0.5]])
         offset = np.array([0.05, 0.02, -0.07])
         special = np.array([0.1, 0., -0.1])
-        fitted = [self.makeSource(weights) for weights in expected]
-        for source, change in zip(fitted, (0., 0., special)):
-            # The total flux of each visit should not matter.
-            source.visitWeights = [total*(source.weights + offset + change) for total in (0.9, 1., 1.1)]
-        notFit = self.makeSource([0.5, 0.2, 0.3], doFit=False)
-        tooFew = self.makeSource([0.5, 0.2, 0.3])
-        tooFew.visitWeights = [np.array([0., 0., 1.])]*(self.config.minNVisits - 1)
-        self.task.combine_visit_weights(fitted + [notFit, tooFew])
-        for source, weights in zip(fitted[:2], expected):
-            self.assertFloatsAlmostEqual(source.weights, np.array(weights), atol=1e-12)
-        self.assertFloatsAlmostEqual(fitted[2].weights, expected[2] + special, atol=1e-12)
+        coaddShift = np.array([[0.5, -0.3], [0., 0.], [-0.4, 0.2]])
+        model = self.drawStar(geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(35, 35)), 17, 17, [(0, 0)], [1.])
+
+        def makeSource(weights, **kwargs):
+            source = self.makeSource(weights, **kwargs)
+            source.nVisits = self.config.minNVisits
+            source.unshifted += model
+            source.subfilters += model
+            return source
+
+        fitted = [makeSource(weights) for weights in expected]
+        notFit = makeSource([0.5, 0.2, 0.3], doFit=False)
+        tooFew = makeSource([0.5, 0.2, 0.3])
+        tooFew.nVisits -= 1
+        fits = [expected[0] + offset, expected[1] + offset, expected[2] + offset + special]
+        with unittest.mock.patch.object(self.task, "solve_weights", side_effect=fits):
+            self.task.fit_weights(fitted + [notFit, tooFew], coaddShift)
+        for source, weights in zip(fitted, (expected[0], expected[1], expected[2] + special)):
+            self.assertTrue(source.doFit)
+            self.assertFloatsAlmostEqual(source.weights, weights, atol=1e-12)
         for source in (notFit, tooFew):
             self.assertFalse(source.doFit)
             self.assertFloatsAlmostEqual(source.weights, np.array([0.5, 0.2, 0.3]))
+            self.assertEqual(source.position, self.center)
+        # The models move with the position, so that the centroid of the source
+        # in the coadd stays the same.
+        self.assertFloatsAlmostEqual(fitted[0].position.getX(), self.center.getX(), rtol=1e-12)
+        dy, dx = -special @ coaddShift
+        self.assertFloatsAlmostEqual(fitted[2].position.getX(), self.center.getX() + dx, rtol=1e-12)
+        self.assertFloatsAlmostEqual(fitted[2].position.getY(), self.center.getY() + dy, rtol=1e-12)
+        yy, xx = np.mgrid[:35, :35]
+        for image in (fitted[2].unshifted, *fitted[2].subfilters):
+            self.assertFloatsAlmostEqual(np.sum(image*xx)/np.sum(image), 17 + dx, atol=1e-6)
+            self.assertFloatsAlmostEqual(np.sum(image*yy)/np.sum(image), 17 + dy, atol=1e-6)
 
 
 class RunTestCase(DcrTestBase):
@@ -846,10 +931,14 @@ class RunTestCase(DcrTestBase):
                 for record in (unshifted, smeared):
                     weights = np.array([record[f"subfilterWeight_{subfilter}"] for subfilter in range(3)])
                     self.assertFloatsAlmostEqual(np.sum(weights), 1., atol=1e-6)
-                    if star is not self.stars[-1]:
-                        self.assertFloatsAlmostEqual(weights, star["weights"], atol=0.002)
-                        self.assertFloatsAlmostEqual(record.getX(), star["x"], atol=0.01)
-                        self.assertFloatsAlmostEqual(record.getY(), star["y"], atol=0.01)
+                    # The fit is held close to the weights expected from the
+                    # color, which are wrong for the last star.
+                    tolerance = 0.04 if star is self.stars[-1] else 0.005
+                    self.assertFloatsAlmostEqual(weights, star["weights"], atol=tolerance)
+                    self.assertFloatsAlmostEqual(record.getX(), star["x"], atol=2*tolerance)
+                    self.assertFloatsAlmostEqual(record.getY(), star["y"], atol=2*tolerance)
+                    position = self.wcs.skyToPixel(record.getCoord())
+                    self.assertPairsAlmostEqual(position, record.getCentroid(), maxDiff=1e-6)
                     average = [record[f"averageWeight_{subfilter}"] for subfilter in range(3)]
                     self.assertFloatsAlmostEqual(np.array(average), self.averageWeights, rtol=1e-6)
                     wavelengths = [record[f"subfilterWavelength_{subfilter}"] for subfilter in range(3)]
@@ -859,12 +948,22 @@ class RunTestCase(DcrTestBase):
         before, after = self.residuals(catalog)
         self.assertGreater(before.max(), 0.05)
         self.assertLess(after[:-1].max(), 0.002)
-        # The weights expected from the color of the unusual star are wrong,
-        # and would leave more than half of its residual.
-        self.assertLess(after[-1], before[-1]/2)
+        # The color of the unusual star does not describe its spectrum, so most
+        # of its correction is from the fit.
+        self.assertGreater(before[-1], 0.07)
+        self.assertLess(after[-1], 0.02)
 
         # The residual coadd has all of the stars subtracted.
         self.assertLess(np.abs(result.dcrResidual.image.array).max(), 0.02*self.before.max())
+
+    def testRunWithoutColors(self):
+        """Bright stars are still corrected if there are no colors."""
+        self.setConfig(useColors=False)
+        result = self.runTask(self.makeWarps(), withColors=False)
+        self.assertEqual(len(result.dcrCorrectionCatalog), 2*len(self.stars))
+        before, after = self.residuals(result.dcrCorrectionCatalog)
+        self.assertGreater(before.max(), 0.05)
+        self.assertLess(after.max(), 0.025)
 
     def testRunProblemInputs(self):
         """Problems with single visits or sources do not affect the others."""
