@@ -379,6 +379,7 @@ class MakeDirectWarpConfig(
         self.warper.warpingKernelName = "lanczos3"
         self.warper.cacheSize = 0
         self.maskedFractionWarper.warpingKernelName = "bilinear"
+        self.maskedFractionWarper.cacheSize = 0
 
 
 class MakeDirectWarpTask(PipelineTask):
