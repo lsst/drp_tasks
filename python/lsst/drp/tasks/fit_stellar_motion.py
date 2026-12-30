@@ -455,6 +455,30 @@ class FitStellarMotionTask(pipeBase.PipelineTask):
 
         return allVisitStars, visitInfo
 
+    @staticmethod
+    def _find_rows(column, values):
+        """Find the rows of a column of unique integers that have given values.
+
+        Parameters
+        ----------
+        column : `numpy.ndarray` or `astropy.table.Column`
+            Unique values, in any order.
+        values : `numpy.ndarray` or `astropy.table.Column`
+            Values to find. All of them must be in ``column``.
+
+        Returns
+        -------
+        rows : `numpy.ndarray`
+            Row of each of the values.
+        """
+        column = np.asarray(column)
+        values = np.asarray(values)
+        order = np.argsort(column)
+        rows = order[np.searchsorted(column, values, sorter=order)]
+        if not np.array_equal(column[rows], values):
+            raise RuntimeError("Some of the values are not in the column.")
+        return rows
+
     def _fit_objects(self, visitStars, starCatalogRef, starSources, visitInfo, fitEpoch, refCatalog=None):
         """Fit full 5-d position, proper motion, and parallax for associated
         sources.
@@ -495,90 +519,85 @@ class FitStellarMotionTask(pipeBase.PipelineTask):
             )
             refCoord = astropy.coordinates.SkyCoord(refCatalog["ra"], refCatalog["dec"])
             refId, refD2d, _ = starCoord.match_to_catalog_sky(refCoord)
+            hasReference = refD2d.arcsecond < self.config.referenceMatchRadius
+            refData = np.stack(
+                [refCatalog[name] for name in ("ra", "dec", "raPM", "decPM", "parallax")], axis=1
+            )
+            refCovariance = np.asarray(refCatalog["covariance"])
 
             identity = wcsfit.IdentityMap()
             icrs = wcsfit.SphericalICRS()
             refWcs = wcsfit.Wcs(identity, icrs, "Identity", np.pi / 180.0)
 
-        objects = np.unique(visitStars["obj_index"])
-        objects.sort()
+        else:
+            hasReference = np.zeros(len(starCatalog), dtype=bool)
+
+        # Sort the detections by object, so that those of one object are a
+        # slice of plain arrays. Searching or slicing the table for each object
+        # would dominate the run time.
+        order = np.argsort(visitStars["obj_index"], kind="stable")
+        objects, starts = np.unique(np.asarray(visitStars["obj_index"])[order], return_index=True)
+        stops = np.append(starts[1:], len(order))
+        ra, dec, raErr, decErr, raDecCov = (
+            np.asarray(visitStars[name])[order] for name in ("ra", "dec", "raErr", "decErr", "ra_dec_Cov")
+        )
+        raVar = raErr**2
+        decVar = decErr**2
+        visitRows = self._find_rows(visitInfo["visit"], visitStars["visit"][order])
+        observatories = np.asarray(visitInfo["observatory"])[visitRows]
+        mjds = np.asarray(visitInfo["mjd"])[visitRows]
+        sourceRows = self._find_rows(starSources["sourceId"], visitStars["sourceId"][order])
+
+        cdMatrix = afwGeom.makeCdMatrix(1.0 * lsst.geom.degrees, 0 * lsst.geom.degrees, True)
 
         # Make empty arrays to fill in, with NaN for any unfittable objects.
         objectPositions = np.ones((len(starCatalog), 5)) * np.nan
         objectCovariances = np.ones((len(starCatalog), 5, 5)) * np.nan
         predictedRADec = np.ones((len(starSources), 2)) * np.nan
         referenceId = np.zeros(len(starCatalog), dtype=int)
-        nSources = np.zeros(len(starCatalog), dtype=int)
-        refPositions = Table(
-            np.ones((len(starCatalog), 5)) * np.nan,
-            names=("ref_ra", "ref_dec", "ref_raPM", "ref_decPM", "ref_parallax"),
-            dtype=("f8", "f8", "f8", "f8", "f8"),
-        )
-        for object in objects:
-            # Get all detections for this object.
-            detectionInds = visitStars["obj_index"] == object
-            detections = visitStars[detectionInds]
-            nDetections = len(detections)
-            scienceDetections = np.ones(len(detections), dtype=bool)
+        refPositions = np.ones((len(starCatalog), 5)) * np.nan
+        for object, start, stop in zip(objects, starts, stops):
+            detections = slice(start, stop)
+            nDetections = stop - start
 
-            objectObservatories = visitInfo.loc[detections["visit"]]["observatory"]
-            objectMjds = visitInfo.loc[detections["visit"]]["mjd"]
+            if not hasReference[object] and nDetections < 3:
+                # If there is no associated reference object, there must be at
+                # least three detections in order to fit the 5-d solution.
+                continue
 
             # Move detections to be tangent plane around median position.
-            medRA = np.median(detections["ra"])
-            medDec = np.median(detections["dec"])
+            medRA = np.median(ra[detections])
+            medDec = np.median(dec[detections])
             tangentPoint = lsst.geom.SpherePoint(medRA, medDec, lsst.geom.degrees)
-            cdMatrix = afwGeom.makeCdMatrix(1.0 * lsst.geom.degrees, 0 * lsst.geom.degrees, True)
             iwcToSkyWcs = afwGeom.makeSkyWcs(lsst.geom.Point2D(0, 0), tangentPoint, cdMatrix)
-            tanX, tanY = iwcToSkyWcs.skyToPixelArray(detections["ra"], detections["dec"], degrees=True)
+            tanX, tanY = iwcToSkyWcs.skyToPixelArray(ra[detections], dec[detections], degrees=True)
 
             match = wcsfit.PMMatch(
                 tanX,
                 tanY,
-                detections["raErr"] ** 2,
-                detections["decErr"] ** 2,
-                detections["ra_dec_Cov"],
-                objectMjds,
-                objectObservatories,
+                raVar[detections],
+                decVar[detections],
+                raDecCov[detections],
+                mjds[detections],
+                observatories[detections],
                 medRA,
                 medDec,
                 fitEpoch.mjd,
             )
 
-            if self.config.includeReferenceCatalog and (
-                refD2d[object].arcsecond < self.config.referenceMatchRadius
-            ):
-                nDetections += 1
-                refMatch = refCatalog[refId[object]]
-                match.addPMDetection(
-                    refMatch["ra"],
-                    refMatch["dec"],
-                    refMatch["raPM"],
-                    refMatch["decPM"],
-                    refMatch["parallax"],
-                    refMatch["covariance"],
-                    refWcs,
-                )
-                scienceDetections = np.append(scienceDetections, False)
-                referenceId[object] = refMatch["id"]
-                refPositions[object] = refMatch[["ra", "dec", "raPM", "decPM", "parallax"]]
-
-            elif nDetections < 3:
-                # If there is no associated reference object, there must be at
-                # least three detections in order to fit the 5-d solution.
-                continue
+            if hasReference[object]:
+                refIndex = refId[object]
+                match.addPMDetection(*refData[refIndex], refCovariance[refIndex], refWcs)
+                referenceId[object] = refCatalog["id"][refIndex]
+                refPositions[object] = refData[refIndex]
 
             # Solve, get best-fit position and covariance, and prediction for
             # the object position at the detection epochs.
             match.solve()
-            fullPosition = match.getFit()
-            objectPositions[object] = fullPosition
+            objectPositions[object] = match.getFit()
             objectCovariances[object] = match.getFitCovariance()
-            nSources[object] = nDetections
-            predictedPositions = match.predictAtDetections()
-            predictedRADec[starSources.loc_indices[detections["sourceId"]]] = predictedPositions[
-                scienceDetections
-            ]
+            # The reference object is the last detection, if there is one.
+            predictedRADec[sourceRows[detections]] = match.predictAtDetections()[:nDetections]
 
         # The range of RA from gbdes is -180 to 180 degrees.
         objectPositions[:, 0] %= 360.0
@@ -601,6 +620,9 @@ class FitStellarMotionTask(pipeBase.PipelineTask):
                     columnName = f"{name2}_{name1}_Cov"
                     outCat[columnName] = objectCovariances[:, i, j]
 
+        refPositions = Table(
+            refPositions, names=("ref_ra", "ref_dec", "ref_raPM", "ref_decPM", "ref_parallax")
+        )
         outCat = hstack([outCat, refPositions])
         outCat["isolated_star_id"] = starCatalog["isolated_star_id"]
         outCat["epoch"] = fitEpoch.mjd
