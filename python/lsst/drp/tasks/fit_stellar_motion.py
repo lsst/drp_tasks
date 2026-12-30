@@ -168,8 +168,8 @@ class FitStellarMotionConnections(
         super().__init__(config=config)
 
         if not self.config.includeReferenceCatalog:
-            self.inputs.remove("referenceCatalog")
-            self.inputs.remove("skymap")
+            del self.referenceCatalog
+            del self.skymap
         if self.config.outputEpoch:
             self.inputs.remove("visitTable")
 

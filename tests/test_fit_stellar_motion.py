@@ -269,6 +269,16 @@ class FitStellarMotionTestCase(unittest.TestCase):
         """Test that the RA errors contain the factor cos(dec) once."""
         self._checkReferenceCovariance(dec=-70)
 
+    def test_connections_without_reference(self):
+        """Test that the reference catalog is not an input if it is not used,
+        so that the task can run without it.
+        """
+        config = FitStellarMotionTask.ConfigClass()
+        config.includeReferenceCatalog = False
+        connections = config.connections.ConnectionsClass(config=config)
+        self.assertEqual(connections.prerequisiteInputs, set())
+        self.assertNotIn("skymap", connections.inputs)
+
     def test_ra_range(self):
         """Test that RA runs from 0 to 360 degrees."""
         self._setStars(200, 2)
