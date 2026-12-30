@@ -128,7 +128,7 @@ class MockCompareWarpAssembleCoaddTask(MockAssembleCoaddTask, CompareWarpAssembl
         inputs = self.prepareInputs(warpRefList, mockSkyInfo.bbox, psfMatchedWarpRefList)
 
         assembleStaticSkyModel = MockAssembleCoaddTask(config=self.config.assembleStaticSkyModel)
-        templateCoadd = assembleStaticSkyModel.runQuantum(mockSkyInfo, warpRefList)
+        templateCoadd = assembleStaticSkyModel.runQuantum(mockSkyInfo, psfMatchedWarpRefList or warpRefList)
 
         supplementaryData = pipeBase.Struct(
             templateCoadd=templateCoadd.coaddExposure,
@@ -243,6 +243,36 @@ class AssembleCoaddTestCase(lsst.utils.tests.TestCase):
         config = MockCompareWarpAssembleCoaddConfig()
         assembleTask = MockCompareWarpAssembleCoaddTask(config=config)
         self.checkRun(assembleTask)
+
+    def testMissingPsfMatchedWarp(self):
+        """Test that a visit whose PSF-matched warp does not exist or has no
+        good pixels, so that its pixels are not used, is not an input of the
+        coadd and its PSF either.
+        """
+        missing = 3
+        visits = [handle.dataId["visit"] for handle in self.handleList]
+        for case, removed, masked in (("all", [], []), ("missing", [missing], []), ("masked", [], [missing])):
+            with self.subTest(case=case):
+                for i in masked:
+                    mask = self.handleListPsfMatched[i].inMemoryDataset.mask
+                    mask.array[:, :] |= mask.getPlaneBitMask("NO_DATA")
+                config = MockInputMapAssembleCoaddConfig(doNImage=True)
+                assembleTask = MockInputMapAssembleCoaddTask(config=config)
+                result = assembleTask.runQuantum(
+                    self.skyInfo,
+                    self.handleList,
+                    psfMatchedWarpRefList=[
+                        handle for i, handle in enumerate(self.handleListPsfMatched) if i not in removed
+                    ],
+                )
+                expected = [visit for i, visit in enumerate(visits) if i not in removed + masked]
+                inputs = result.coaddExposure.getInfo().getCoaddInputs()
+                self.assertEqual(list(inputs.visits["id"]), expected)
+                self.assertEqual(set(inputs.ccds["visit"]), set(expected))
+                self.assertEqual(result.coaddExposure.psf.getComponentCount(), len(expected))
+                self.assertEqual(result.nImage.array.max(), len(expected))
+                metadata = result.inputMap.metadata
+                self.assertEqual({metadata[key] for key in metadata if key.endswith("VIS")}, set(expected))
 
     def testAssembleDCR(self):
         config = MockDcrAssembleCoaddConfig()
