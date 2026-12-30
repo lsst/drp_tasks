@@ -669,10 +669,12 @@ class ReprocessVisitImageTask(pipeBase.PipelineTask):
             Id of detector for this exposure, to get the correct sources from
             calib_sources for cross-matching.
         """
-        # NOTE: we don't remove the sky sources here, but they should be very
-        # far from any actual source, and so should not match with anything.
         use = calib_sources["detector"] == detector
-        with smatch.Matcher(sources["coord_ra"], sources["coord_dec"]) as matcher:
+        # The parent of a blend can have the same position as one of its
+        # children, so only primary sources may be matched. This removes the
+        # sky sources as well.
+        primary = np.flatnonzero(sources["detect_isPrimary"])
+        with smatch.Matcher(sources["coord_ra"][primary], sources["coord_dec"][primary]) as matcher:
             _, i1, i2, _ = matcher.query_knn(
                 calib_sources[use]["coord_ra"],
                 calib_sources[use]["coord_dec"],
@@ -684,7 +686,7 @@ class ReprocessVisitImageTask(pipeBase.PipelineTask):
         for field in self.psf_fields:
             # NOTE: Have to fill a full-sized array first, then set with it.
             result = np.zeros(len(sources), dtype=bool)
-            result[i1] = calib_sources[use][i2][field]
+            result[primary[i1]] = calib_sources[use][i2][field]
             sources[field] = result
 
     def _apply_photo_calib(self, exposure, sources_footprints, photo_calib):
