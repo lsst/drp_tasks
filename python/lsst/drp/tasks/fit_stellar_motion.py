@@ -580,6 +580,12 @@ class FitStellarMotionTask(pipeBase.PipelineTask):
                 scienceDetections
             ]
 
+        # The errors of the positions from gbdes are in mas, while the positions
+        # are in degrees. Proper motions and parallaxes stay in mas/yr and mas.
+        masToDegrees = (1 * u.mas).to_value(u.degree)
+        errorUnits = np.array([masToDegrees, masToDegrees, 1.0, 1.0, 1.0])
+        objectCovariances *= errorUnits[:, np.newaxis] * errorUnits[np.newaxis, :]
+
         outCat = Table(objectPositions, names=self.config.positionNames)
         outCat["referenceId"] = referenceId
         for i, name1 in enumerate(self.config.positionNames):
