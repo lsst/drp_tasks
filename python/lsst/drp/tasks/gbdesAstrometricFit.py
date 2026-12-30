@@ -619,14 +619,14 @@ class GbdesAstrometricFitConfig(
     systematicError = pexConfig.Field(
         dtype=float,
         doc=(
-            "Systematic error padding added in quadrature for the science catalogs (marcsec). The default"
+            "Systematic error padding added in quadrature for the science catalogs (mas). The default "
             "value is equivalent to 0.02 pixels for HSC."
         ),
-        default=0.0034,
+        default=3.4,
     )
     referenceSystematicError = pexConfig.Field(
         dtype=float,
-        doc="Systematic error padding added in quadrature for the reference catalog (marcsec).",
+        doc="Systematic error padding added in quadrature for the reference catalog (mas).",
         default=0.0,
     )
     useColor = pexConfig.Field(
