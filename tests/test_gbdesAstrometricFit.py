@@ -48,7 +48,7 @@ from lsst.drp.tasks.gbdesAstrometricFit import (
 )
 from lsst.meas.algorithms import ReferenceObjectLoader
 from lsst.meas.algorithms.testUtils import MockRefcatDataId
-from lsst.pipe.base import InMemoryDatasetHandle
+from lsst.pipe.base import InMemoryDatasetHandle, Struct
 
 TESTDIR = os.path.abspath(os.path.dirname(__file__))
 
@@ -1064,6 +1064,32 @@ class TestGbdesGlobalAstrometricFit(TestGbdesAstrometricFit):
                     decs.append(dec.asDegrees())
             np.testing.assert_allclose(ras, ras[0])
             np.testing.assert_allclose(decs, decs[0])
+
+    def test_association_with_missing_detector(self):
+        """Test that each star starts a new group of sources if its first
+        sources are on a detector that is not part of the fit.
+        """
+        science = self.extensionInfo.extensionType == "SCIENCE"
+        kept = science.copy()
+        kept[np.flatnonzero(science)[0]] = False
+        extensionInfo = Struct(
+            **{name: np.asarray(value)[kept] for name, value in self.extensionInfo.getDict().items()}
+        )
+        associations, _ = self.task._associate_from_isolated_sources(
+            self.isolatedStarSources, self.isolatedStarCatalogs, extensionInfo, {}
+        )
+
+        keptDetectors = set(zip(extensionInfo.visit, extensionInfo.detector))
+        expected = []
+        nSkippedFirst = 0
+        for isolatedStarSourceRef in self.isolatedStarSources:
+            sources = isolatedStarSourceRef.get()
+            for _, group in sources.groupby("obj_index"):
+                inFit = [pair in keptDetectors for pair in zip(group["visit"], group["detector"])]
+                expected.extend(range(sum(inFit)))
+                nSkippedFirst += not inFit[0] and any(inFit)
+        self.assertGreater(nSkippedFirst, 0)
+        np.testing.assert_array_equal(associations.sequence, expected)
 
     def test_refCatLoader(self):
         """Test loading objects from the refCat in each of the fields."""

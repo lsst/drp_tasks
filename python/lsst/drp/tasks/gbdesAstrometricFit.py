@@ -1894,14 +1894,17 @@ class GbdesAstrometricFitTask(pipeBase.PipelineTask):
                 tractExtensions[outputInds] = extensionIndex
                 tractObjIndices[outputInds] = issIndices[outputInds]
 
-            uniqueObjects = np.arange(np.array(allObjectIndices).max() + 2)
-            sorted = np.searchsorted(np.array(allObjectIndices), uniqueObjects)
-            objectCount = np.diff(sorted)
-            tractSequence = np.concatenate([np.arange(count) for count in objectCount])
+            # The first source of each object must have the sequence number 0,
+            # so number only the sources that are used. They are sorted by
+            # object.
+            usedObjectIndices = np.array(allObjectIndices)[~skippedSources]
+            tractSequence = np.arange(len(usedObjectIndices)) - np.searchsorted(
+                usedObjectIndices, usedObjectIndices
+            )
 
             extensions.extend(list(tractExtensions[~skippedSources]))
             object_indices.extend(list(tractObjIndices[~skippedSources]))
-            sequences.extend(list(tractSequence[~skippedSources]))
+            sequences.extend(list(tractSequence))
 
         associations = pipeBase.Struct(extn=extensions, obj=object_indices, sequence=sequences)
         return associations, sourceDict
