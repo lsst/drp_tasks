@@ -419,6 +419,48 @@ class AssembleCellCoaddTestCase(lsst.utils.tests.TestCase):
                 )
                 np.testing.assert_array_equal(noise_image, positive_sentinel_value)
 
+    def test_inexact_psf_where_an_input_has_no_data(self):
+        """Pixels that one input lacks must be marked with INEXACT_PSF.
+
+        The input is still a part of the PSF of the cell, whatever the reason
+        for which its pixels are left out.
+        """
+        for plane in ARTIFACT_MASK_PLANES:
+            afwImage.Mask.addMaskPlane(plane)
+        strip = lsst.geom.Box2I(
+            lsst.geom.Point2I(self.skyInfo.bbox.getCenter()) - lsst.geom.Extent2I(10, 30),
+            lsst.geom.Extent2I(20, 60),
+        )
+
+        def coadd_mask(with_strip):
+            artifact_masks = []
+            for i, handle in enumerate(self.handleList):
+                artifact_mask = handle.get().mask.clone()
+                artifact_mask.array[:, :] = 0
+                if with_strip and i == 0:
+                    artifact_mask[strip].array[:, :] = artifact_mask.getPlaneBitMask("NO_DATA")
+                artifact_masks.append(
+                    pipeBase.InMemoryDatasetHandle(
+                        artifact_mask, storageClass="Mask", copy=True, dataId=handle.dataId
+                    )
+                )
+            self.runTask(artifactMaskRefList=artifact_masks)
+            return self.result.multipleCellCoadd.stitch().asExposure().mask
+
+        complete = coadd_mask(with_strip=False)
+        n_inputs = [len(cell.inputs) for cell in self.result.multipleCellCoadd.cells.values()]
+        mask = coadd_mask(with_strip=True)
+        self.assertEqual(
+            [len(cell.inputs) for cell in self.result.multipleCellCoadd.cells.values()], n_inputs
+        )
+
+        self.assertEqual((complete.array & complete.getPlaneBitMask("INEXACT_PSF")).sum(), 0)
+        expected = afwImage.ImageI(mask.getBBox())
+        expected[strip].array[:, :] = 1
+        inexact_psf = (mask.array & mask.getPlaneBitMask("INEXACT_PSF")) != 0
+        np.testing.assert_array_equal(inexact_psf, expected.array.astype(bool))
+        self.assertEqual((mask.array & mask.getPlaneBitMask("NO_DATA")).sum(), 0)
+
     def test_noise_coaddition_matches_image(self):
         """Replacing each warp's image plane with its noise realization should
         produce a coadd image identical to the coadded noise realization.
