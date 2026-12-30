@@ -3181,7 +3181,7 @@ class GbdesGlobalAstrometricMultibandFitConnections(
 
 
 class GbdesGlobalAstrometricMultibandFitConfig(
-    GbdesAstrometricFitConfig,
+    GbdesGlobalAstrometricFitConfig,
     pipelineConnections=GbdesGlobalAstrometricMultibandFitConnections,
 ):
     """Configuration for the GbdesGlobalAstrometricMultibandFitTask"""
@@ -3195,4 +3195,4 @@ class GbdesGlobalAstrometricMultibandFitTask(GbdesGlobalAstrometricFitTask):
     """
 
     ConfigClass = GbdesGlobalAstrometricMultibandFitConfig
-    _DefaultName = "gbdesAstrometricMultibandFit"
+    _DefaultName = "gbdesGlobalAstrometricMultibandFit"

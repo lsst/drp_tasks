@@ -42,8 +42,10 @@ from lsst.daf.base import PropertyList
 from lsst.drp.tasks.gbdesAstrometricFit import (
     GbdesAstrometricFitConfig,
     GbdesAstrometricFitTask,
+    GbdesAstrometricMultibandFitTask,
     GbdesGlobalAstrometricFitConfig,
     GbdesGlobalAstrometricFitTask,
+    GbdesGlobalAstrometricMultibandFitTask,
     calculate_apparent_motion,
 )
 from lsst.meas.algorithms import ReferenceObjectLoader
@@ -1090,6 +1092,15 @@ class TestGbdesGlobalAstrometricFit(TestGbdesAstrometricFit):
                 nSkippedFirst += not inFit[0] and any(inFit)
         self.assertGreater(nSkippedFirst, 0)
         np.testing.assert_array_equal(associations.sequence, expected)
+
+    def test_multiband_prep_sky(self):
+        """Test that the multiband task finds the same fields."""
+        config = GbdesGlobalAstrometricMultibandFitTask.ConfigClass()
+        config.visitOverlap = self.config.visitOverlap
+        task = GbdesGlobalAstrometricMultibandFitTask(config=config)
+        self.assertNotEqual(task.getName(), GbdesAstrometricMultibandFitTask._DefaultName)
+        _, fieldRegions = task._prep_sky(self.inputVisitSummary)
+        self.assertEqual(fieldRegions, self.fieldRegions)
 
     def test_refCatLoader(self):
         """Test loading objects from the refCat in each of the fields."""
