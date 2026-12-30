@@ -580,6 +580,10 @@ class FitStellarMotionTask(pipeBase.PipelineTask):
                 scienceDetections
             ]
 
+        # The range of RA from gbdes is -180 to 180 degrees.
+        objectPositions[:, 0] %= 360.0
+        predictedRADec[:, 0] %= 360.0
+
         # The errors of the positions from gbdes are in mas, while the positions
         # are in degrees. Proper motions and parallaxes stay in mas/yr and mas.
         masToDegrees = (1 * u.mas).to_value(u.degree)

@@ -265,6 +265,20 @@ class FitStellarMotionTestCase(unittest.TestCase):
         """Test the errors and covariances of the output, and their units."""
         self._checkReferenceCovariance(dec=2)
 
+    def test_ra_range(self):
+        """Test that RA runs from 0 to 360 degrees."""
+        self._setStars(200, 2)
+        outCat, predictedRADec = self.task._fit_objects(
+            self.visitStars,
+            self.starCatalogHandle,
+            self.starSources,
+            self.visitInfo,
+            self.time0,
+            refCatalog=self.refCat,
+        )
+        npt.assert_allclose(outCat["ra"], self.ras)
+        npt.assert_allclose(predictedRADec["ra"], self.visitStars["ra"])
+
 
 if __name__ == "__main__":
     unittest.main()
