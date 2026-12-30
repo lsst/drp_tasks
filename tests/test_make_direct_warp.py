@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import unittest
+import unittest.mock
 from typing import Self, Type
 
 import numpy as np
@@ -30,6 +31,7 @@ import numpy as np
 import lsst.afw.cameraGeom.testUtils
 import lsst.afw.image
 import lsst.afw.math as afwMath
+import lsst.afw.table as afwTable
 import lsst.skymap as skyMap
 import lsst.utils.tests
 from lsst.afw.detection import GaussianPsf
@@ -384,6 +386,34 @@ class MakeWarpTestCase(lsst.utils.tests.TestCase):
         makeWarp = MakeDirectWarpTask(config=config)
         with self.assertRaises(RuntimeError, msg="No background to revert"):
             makeWarp.run(warp_detector_inputs, sky_info=copy.deepcopy(self.skyInfo), visit_summary=None)
+
+    def test_preselect_without_visit_summary_row(self):
+        """Test that a detector without a row in the visit summary is dropped
+        and that the others are kept.
+        """
+        schema = afwTable.ExposureTable.makeMinimalSchema()
+        lsst.afw.image.ExposureSummaryStats.update_schema(schema)
+        schema.addField("band", type="String", size=2)
+        schema.addField("visit", type="L")
+        visit_summary = afwTable.ExposureCatalog(schema)
+        for detector in (2, 4, 5):
+            row = visit_summary.addNew()
+            row.setId(detector)
+            row.setWcs(self.exposure.wcs)
+            row.setBBox(self.exposure.getBBox())
+            row["band"] = "r"
+        inputs = {
+            detector: WarpDetectorInputs(
+                exposure_or_handle=None, data_id=self.generate_data_id(detector_id=detector)
+            )
+            for detector in (1, 2, 3, 4, 5)
+        }
+        config = copy.copy(self.config)
+        config.doSelectPreWarp = True
+        task = MakeDirectWarpTask(config=config)
+        with unittest.mock.patch.object(task.select, "isValid", return_value=True):
+            selected = task._preselect_inputs(inputs, self.skyInfo, visit_summary)
+        self.assertEqual(selected, {detector: inputs[detector] for detector in (2, 4, 5)})
 
     def test_long_data_ids(self):
         """Test MakeDirectWarpTask fails gracefully with no good pixels.
