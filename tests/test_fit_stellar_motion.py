@@ -265,6 +265,10 @@ class FitStellarMotionTestCase(unittest.TestCase):
         """Test the errors and covariances of the output, and their units."""
         self._checkReferenceCovariance(dec=2)
 
+    def test_errors_from_reference_far_south(self):
+        """Test that the RA errors contain the factor cos(dec) once."""
+        self._checkReferenceCovariance(dec=-70)
+
     def test_ra_range(self):
         """Test that RA runs from 0 to 360 degrees."""
         self._setStars(200, 2)
