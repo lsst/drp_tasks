@@ -309,6 +309,17 @@ class ReprocessVisitImageTaskTests(lsst.utils.tests.TestCase):
                 for field in task.psf_fields:
                     self.assertEqual(list(sources[field]), is_primary)
 
+    def test_match_calib_sources_radius(self):
+        """Only sources within ``calib_match_radius`` can be matched."""
+        task = ReprocessVisitImageTask(config=self.config)
+        radius = self.config.calib_match_radius
+        for offset, matched in ((0.9 * radius, True), (1.1 * radius, False), (1.0, False)):
+            with self.subTest(offset=offset):
+                sources, calib_sources = self._make_match_inputs(task, [offset], [True])
+                task._match_calib_sources(sources, calib_sources, 42)
+                for field in task.psf_fields:
+                    self.assertEqual(list(sources[field]), [matched])
+
     def test_update_masks(self):
 
         config = self.config

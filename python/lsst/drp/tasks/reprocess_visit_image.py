@@ -674,10 +674,13 @@ class ReprocessVisitImageTask(pipeBase.PipelineTask):
         # children, so only primary sources may be matched. This removes the
         # sky sources as well.
         primary = np.flatnonzero(sources["detect_isPrimary"])
-        with smatch.Matcher(sources["coord_ra"][primary], sources["coord_dec"][primary]) as matcher:
+        # The catalogs have coordinates in radians, but smatch needs degrees.
+        with smatch.Matcher(
+            np.rad2deg(sources["coord_ra"][primary]), np.rad2deg(sources["coord_dec"][primary])
+        ) as matcher:
             _, i1, i2, _ = matcher.query_knn(
-                calib_sources[use]["coord_ra"],
-                calib_sources[use]["coord_dec"],
+                np.rad2deg(calib_sources[use]["coord_ra"]),
+                np.rad2deg(calib_sources[use]["coord_dec"]),
                 1,
                 self.config.calib_match_radius / 3600.0,
                 return_indices=True,
