@@ -603,8 +603,9 @@ class FitStellarMotionTask(pipeBase.PipelineTask):
         objectPositions[:, 0] %= 360.0
         predictedRADec[:, 0] %= 360.0
 
-        # The errors of the positions from gbdes are in mas, while the positions
-        # are in degrees. Proper motions and parallaxes stay in mas/yr and mas.
+        # The errors of the positions from gbdes are in mas, while the
+        # positions are in degrees. Proper motions and parallaxes stay in
+        # mas/yr and mas.
         masToDegrees = (1 * u.mas).to_value(u.degree)
         errorUnits = np.array([masToDegrees, masToDegrees, 1.0, 1.0, 1.0])
         objectCovariances *= errorUnits[:, np.newaxis] * errorUnits[np.newaxis, :]
