@@ -100,17 +100,12 @@ def calculate_apparent_motion(catalog, refEpoch):
     properMotionDec = catalog["pmDec"].to(u.deg / u.yr) * dt
 
     # Just do calculations for unique mjds:
-    mjds = astropy.time.Time(
-        np.unique(catalog["MJD"].mjd), scale=catalog["MJD"][0].scale, format=catalog["MJD"][0].format
-    )
+    uniqueMjds, mjdIndices = np.unique(catalog["MJD"].mjd, return_inverse=True)
+    mjds = astropy.time.Time(uniqueMjds, scale=catalog["MJD"][0].scale, format=catalog["MJD"][0].format)
     sun = astropy.coordinates.get_body("sun", time=mjds)
     frame = astropy.coordinates.GeocentricTrueEcliptic(equinox=mjds)
-    tmpSunLongitudes = sun.transform_to(frame).lon.radian
-
     # Project back to full table:
-    newTable = astropy.table.Table({"MJD": mjds, "SL": tmpSunLongitudes})
-    joined = astropy.table.join(catalog[["MJD"]], newTable, keys="MJD", keep_order=True)
-    sunLongitudes = joined["SL"]
+    sunLongitudes = sun.transform_to(frame).lon.radian[mjdIndices]
 
     # These equations for parallax come from Equations 5.2 in Van de Kamp's
     # book Stellar Paths. They differ from the parallax calculated in gbdes by
