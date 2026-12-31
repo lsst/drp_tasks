@@ -42,13 +42,15 @@ from lsst.daf.base import PropertyList
 from lsst.drp.tasks.gbdesAstrometricFit import (
     GbdesAstrometricFitConfig,
     GbdesAstrometricFitTask,
+    GbdesAstrometricMultibandFitTask,
     GbdesGlobalAstrometricFitConfig,
     GbdesGlobalAstrometricFitTask,
+    GbdesGlobalAstrometricMultibandFitTask,
     calculate_apparent_motion,
 )
 from lsst.meas.algorithms import ReferenceObjectLoader
 from lsst.meas.algorithms.testUtils import MockRefcatDataId
-from lsst.pipe.base import InMemoryDatasetHandle
+from lsst.pipe.base import InMemoryDatasetHandle, Struct
 
 TESTDIR = os.path.abspath(os.path.dirname(__file__))
 
@@ -1065,6 +1067,41 @@ class TestGbdesGlobalAstrometricFit(TestGbdesAstrometricFit):
             np.testing.assert_allclose(ras, ras[0])
             np.testing.assert_allclose(decs, decs[0])
 
+    def test_association_with_missing_detector(self):
+        """Test that each star starts a new group of sources if its first
+        sources are on a detector that is not part of the fit.
+        """
+        science = self.extensionInfo.extensionType == "SCIENCE"
+        kept = science.copy()
+        kept[np.flatnonzero(science)[0]] = False
+        extensionInfo = Struct(
+            **{name: np.asarray(value)[kept] for name, value in self.extensionInfo.getDict().items()}
+        )
+        associations, _ = self.task._associate_from_isolated_sources(
+            self.isolatedStarSources, self.isolatedStarCatalogs, extensionInfo, {}
+        )
+
+        keptDetectors = set(zip(extensionInfo.visit, extensionInfo.detector))
+        expected = []
+        nSkippedFirst = 0
+        for isolatedStarSourceRef in self.isolatedStarSources:
+            sources = isolatedStarSourceRef.get()
+            for _, group in sources.groupby("obj_index"):
+                inFit = [pair in keptDetectors for pair in zip(group["visit"], group["detector"])]
+                expected.extend(range(sum(inFit)))
+                nSkippedFirst += not inFit[0] and any(inFit)
+        self.assertGreater(nSkippedFirst, 0)
+        np.testing.assert_array_equal(associations.sequence, expected)
+
+    def test_multiband_prep_sky(self):
+        """Test that the multiband task finds the same fields."""
+        config = GbdesGlobalAstrometricMultibandFitTask.ConfigClass()
+        config.visitOverlap = self.config.visitOverlap
+        task = GbdesGlobalAstrometricMultibandFitTask(config=config)
+        self.assertNotEqual(task.getName(), GbdesAstrometricMultibandFitTask._DefaultName)
+        _, fieldRegions = task._prep_sky(self.inputVisitSummary)
+        self.assertEqual(fieldRegions, self.fieldRegions)
+
     def test_refCatLoader(self):
         """Test loading objects from the refCat in each of the fields."""
 
@@ -1191,9 +1228,10 @@ class TestApparentMotion(lsst.utils.tests.TestCase):
         np.random.seed(12345)
 
         self.ras = (np.random.rand(10) + 150.0) * u.degree
-        self.decs = (np.random.rand(10) + 2.5) * u.degree
+        # Far from the equator the RA shifts depend on cos(dec).
+        self.decs = (np.random.rand(10) - 60.0) * u.degree
 
-        self.pmRAs = (np.random.random(10) * 10) * u.mas / u.yr
+        self.pmRACosDecs = (np.random.random(10) * 10) * u.mas / u.yr
         self.pmDecs = (np.random.random(10) * 10) * u.mas / u.yr
 
         self.parallaxes = (abs(np.random.random(10) * 5)) * u.mas
@@ -1213,7 +1251,7 @@ class TestApparentMotion(lsst.utils.tests.TestCase):
             {
                 "ra": self.ras,
                 "dec": self.decs,
-                "pmRA": self.pmRAs,
+                "pmRA": self.pmRACosDecs,
                 "pmDec": self.pmDecs,
                 "parallax": parallaxes,
                 "MJD": self.mjds,
@@ -1221,11 +1259,10 @@ class TestApparentMotion(lsst.utils.tests.TestCase):
         )
         raCorrection, decCorrection = calculate_apparent_motion(data, self.refEpoch)
 
-        pmRACosDec = self.pmRAs * np.cos(self.decs)
         coords = SkyCoord(
             ra=self.ras,
             dec=self.decs,
-            pm_ra_cosdec=pmRACosDec,
+            pm_ra_cosdec=self.pmRACosDecs,
             pm_dec=self.pmDecs,
             obstime=self.refEpoch,
         )
@@ -1289,9 +1326,11 @@ class TestApparentMotion(lsst.utils.tests.TestCase):
         astropyDDec = newCoords.dec.degree - refNewCoords.dec.degree
 
         # The parallax values are on the scale of 1-3 mas, and the difference
-        # between the two calculation methods is ~0.05 mas.
+        # between the two calculation methods is ~0.05 mas. Most of it comes
+        # from the distance of the Earth from the Sun, which the function
+        # takes to be constant.
         self.assertFloatsAlmostEqual(astropyDRA, raCorrection.value, rtol=2e-2)
-        self.assertFloatsAlmostEqual(astropyDDec, decCorrection.value, rtol=2e-2)
+        self.assertFloatsAlmostEqual(astropyDDec, decCorrection.value, rtol=3e-2)
 
 
 def setup_module(module):

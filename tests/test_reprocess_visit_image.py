@@ -265,6 +265,72 @@ class ReprocessVisitImageTaskTests(lsst.utils.tests.TestCase):
 
         self.assertEqual(result.exposure.metadata["BUNIT"], "nJy")
 
+    def _make_match_inputs(self, task, offsets, is_primary):
+        """Make inputs to match one PSF star with sources close to it.
+
+        Parameters
+        ----------
+        task : `ReprocessVisitImageTask`
+            Task that defines the schema of the sources.
+        offsets : `list` [`float`]
+            Distance in declination of each source from the star, in arcsec.
+        is_primary : `list` [`bool`]
+            Value of ``detect_isPrimary`` for each source.
+
+        Returns
+        -------
+        sources : `lsst.afw.table.SourceCatalog`
+            Catalog of sources.
+        calib_sources : `astropy.table.Table`
+            Table with the star, which has all ``calib_psf_*`` flags.
+        """
+        ra, dec = np.deg2rad(30.0), np.deg2rad(-40.0)
+        sources = lsst.afw.table.SourceCatalog(task.sources_schema.schema)
+        for offset, primary in zip(offsets, is_primary, strict=True):
+            record = sources.addNew()
+            record["coord_ra"] = lsst.geom.Angle(ra)
+            record["coord_dec"] = lsst.geom.Angle(dec + np.deg2rad(offset / 3600.0))
+            record["detect_isPrimary"] = primary
+        calib_sources = astropy.table.Table(
+            {"detector": [42], "coord_ra": [ra], "coord_dec": [dec]}
+            | {field: [True] for field in task.psf_fields}
+        )
+        return sources, calib_sources
+
+    def test_match_calib_sources_blend(self):
+        """The flags of a blended PSF star must be set on the deblended
+        source, not on the parent, which can have the same position.
+        """
+        task = ReprocessVisitImageTask(config=self.config)
+        for is_primary in ([False, True], [True, False]):
+            with self.subTest(is_primary=is_primary):
+                sources, calib_sources = self._make_match_inputs(task, [0.0, 0.0], is_primary)
+                task._match_calib_sources(sources, calib_sources, 42)
+                for field in task.psf_fields:
+                    self.assertEqual(list(sources[field]), is_primary)
+
+    def test_match_calib_sources_radius(self):
+        """Only sources within ``calib_match_radius`` can be matched."""
+        task = ReprocessVisitImageTask(config=self.config)
+        radius = self.config.calib_match_radius
+        for offset, matched in ((0.9 * radius, True), (1.1 * radius, False), (1.0, False)):
+            with self.subTest(offset=offset):
+                sources, calib_sources = self._make_match_inputs(task, [offset], [True])
+                task._match_calib_sources(sources, calib_sources, 42)
+                for field in task.psf_fields:
+                    self.assertEqual(list(sources[field]), [matched])
+
+    def test_apply_photo_calib_error(self):
+        """Calibrating the pixels must keep the relative error of the
+        calibration.
+        """
+        mean, relative_error = 0.5, 0.003
+        task = ReprocessVisitImageTask(config=self.config)
+        photo_calib = lsst.afw.image.PhotoCalib(mean, relative_error * mean)
+        task._apply_photo_calib(self.exposure, self.truth_cat, photo_calib)
+        self.assertEqual(self.exposure.photoCalib.getCalibrationMean(), 1.0)
+        self.assertFloatsAlmostEqual(self.exposure.photoCalib.getCalibrationErr(), relative_error, rtol=1e-6)
+
     def test_update_masks(self):
 
         config = self.config

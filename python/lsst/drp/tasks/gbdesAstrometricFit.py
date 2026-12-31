@@ -79,14 +79,16 @@ def calculate_apparent_motion(catalog, refEpoch):
     catalog : `astropy.table.Table`
         Table containing position, proper motion, parallax, and epoch for each
         source, labeled by columns 'ra', 'dec', 'pmRA', 'pmDec', 'parallax',
-        and 'MJD'.
+        and 'MJD'. The proper motion in RA includes the factor cos(dec), as
+        ``raPM`` of `~lsst.drp.tasks.fit_stellar_motion.FitStellarMotionTask`
+        does.
     refEpoch : `astropy.time.Time`
         Epoch of the reference position.
 
     Returns
     -------
     apparentMotionRA : `np.ndarray` [`astropy.units.Quantity`]
-        RA shift in degrees.
+        Shift of the RA coordinate in degrees, without the factor cos(dec).
     apparentMotionDec : `np.ndarray` [`astropy.units.Quantity`]
         Dec shift in degrees.
     """
@@ -98,21 +100,17 @@ def calculate_apparent_motion(catalog, refEpoch):
     properMotionDec = catalog["pmDec"].to(u.deg / u.yr) * dt
 
     # Just do calculations for unique mjds:
-    mjds = astropy.time.Time(
-        np.unique(catalog["MJD"].mjd), scale=catalog["MJD"][0].scale, format=catalog["MJD"][0].format
-    )
+    uniqueMjds, mjdIndices = np.unique(catalog["MJD"].mjd, return_inverse=True)
+    mjds = astropy.time.Time(uniqueMjds, scale=catalog["MJD"][0].scale, format=catalog["MJD"][0].format)
     sun = astropy.coordinates.get_body("sun", time=mjds)
     frame = astropy.coordinates.GeocentricTrueEcliptic(equinox=mjds)
-    tmpSunLongitudes = sun.transform_to(frame).lon.radian
-
     # Project back to full table:
-    newTable = astropy.table.Table({"MJD": mjds, "SL": tmpSunLongitudes})
-    joined = astropy.table.join(catalog[["MJD"]], newTable, keys="MJD", keep_order=True)
-    sunLongitudes = joined["SL"]
+    sunLongitudes = sun.transform_to(frame).lon.radian[mjdIndices]
 
     # These equations for parallax come from Equations 5.2 in Van de Kamp's
     # book Stellar Paths. They differ from the parallax calculated in gbdes by
-    # ~0.01 mas, which is acceptable for QA and plotting purposes.
+    # ~0.01 mas, which is acceptable for QA and plotting purposes. The factor
+    # for RA is a displacement on the sky, which includes cos(dec).
     parallaxFactorRA = np.cos(wcsfit.EclipticInclination) * np.cos(ra_rad) * np.sin(sunLongitudes) - np.sin(
         ra_rad
     ) * np.cos(sunLongitudes)
@@ -124,7 +122,7 @@ def calculate_apparent_motion(catalog, refEpoch):
     parallaxCorrectionRA = parallaxDegrees * parallaxFactorRA
     parallaxCorrectionDec = parallaxDegrees * parallaxFactorDec
 
-    apparentMotionRA = properMotionRA + parallaxCorrectionRA
+    apparentMotionRA = (properMotionRA + parallaxCorrectionRA) / np.cos(dec_rad)
     apparentMotionDec = properMotionDec + parallaxCorrectionDec
 
     return apparentMotionRA, apparentMotionDec
@@ -619,14 +617,14 @@ class GbdesAstrometricFitConfig(
     systematicError = pexConfig.Field(
         dtype=float,
         doc=(
-            "Systematic error padding added in quadrature for the science catalogs (marcsec). The default"
+            "Systematic error padding added in quadrature for the science catalogs (mas). The default "
             "value is equivalent to 0.02 pixels for HSC."
         ),
-        default=0.0034,
+        default=3.4,
     )
     referenceSystematicError = pexConfig.Field(
         dtype=float,
-        doc="Systematic error padding added in quadrature for the reference catalog (marcsec).",
+        doc="Systematic error padding added in quadrature for the reference catalog (mas).",
         default=0.0,
     )
     useColor = pexConfig.Field(
@@ -1894,14 +1892,17 @@ class GbdesAstrometricFitTask(pipeBase.PipelineTask):
                 tractExtensions[outputInds] = extensionIndex
                 tractObjIndices[outputInds] = issIndices[outputInds]
 
-            uniqueObjects = np.arange(np.array(allObjectIndices).max() + 2)
-            sorted = np.searchsorted(np.array(allObjectIndices), uniqueObjects)
-            objectCount = np.diff(sorted)
-            tractSequence = np.concatenate([np.arange(count) for count in objectCount])
+            # The first source of each object must have the sequence number 0,
+            # so number only the sources that are used. They are sorted by
+            # object.
+            usedObjectIndices = np.array(allObjectIndices)[~skippedSources]
+            tractSequence = np.arange(len(usedObjectIndices)) - np.searchsorted(
+                usedObjectIndices, usedObjectIndices
+            )
 
             extensions.extend(list(tractExtensions[~skippedSources]))
             object_indices.extend(list(tractObjIndices[~skippedSources]))
-            sequences.extend(list(tractSequence[~skippedSources]))
+            sequences.extend(list(tractSequence))
 
         associations = pipeBase.Struct(extn=extensions, obj=object_indices, sequence=sequences)
         return associations, sourceDict
@@ -3178,7 +3179,7 @@ class GbdesGlobalAstrometricMultibandFitConnections(
 
 
 class GbdesGlobalAstrometricMultibandFitConfig(
-    GbdesAstrometricFitConfig,
+    GbdesGlobalAstrometricFitConfig,
     pipelineConnections=GbdesGlobalAstrometricMultibandFitConnections,
 ):
     """Configuration for the GbdesGlobalAstrometricMultibandFitTask"""
@@ -3192,4 +3193,4 @@ class GbdesGlobalAstrometricMultibandFitTask(GbdesGlobalAstrometricFitTask):
     """
 
     ConfigClass = GbdesGlobalAstrometricMultibandFitConfig
-    _DefaultName = "gbdesAstrometricMultibandFit"
+    _DefaultName = "gbdesGlobalAstrometricMultibandFit"

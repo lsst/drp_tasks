@@ -30,6 +30,7 @@ __all__ = [
 ]
 
 import copy
+import itertools
 import logging
 import warnings
 
@@ -854,6 +855,8 @@ class AssembleCoaddTask(CoaddBaseTask, pipeBase.PipelineTask):
             List of weights.
         psfMatchedWarpRefList : `list` | None, optional
             List of dataset handles (data references) to psfMatchedWarps.
+            If they are used to find artifacts, warps for which this is `None`
+            are left out.
 
         Raises
         ------
@@ -864,6 +867,14 @@ class AssembleCoaddTask(CoaddBaseTask, pipeBase.PipelineTask):
 
         if psfMatchedWarpRefList:
             assert len(warpRefList) == len(psfMatchedWarpRefList), "Length mismatch"
+
+            if self._doUsePsfMatchedPolygons and any(ref is not None for ref in psfMatchedWarpRefList):
+                # All pixels of a warp without a PSF-matched warp are masked,
+                # so it must not be in the PSF and the other metadata.
+                used = [ref is not None for ref in psfMatchedWarpRefList]
+                warpRefList = list(itertools.compress(warpRefList, used))
+                weightList = list(itertools.compress(weightList, used))
+                psfMatchedWarpRefList = list(itertools.compress(psfMatchedWarpRefList, used))
 
         # We load a single pixel of each coaddTempExp, because we just want to
         # get at the metadata (and we need more than just the PropertySet that
@@ -1000,7 +1011,9 @@ class AssembleCoaddTask(CoaddBaseTask, pipeBase.PipelineTask):
 
             if self.config.doInputMap:
                 visit = exposure.getInfo().getCoaddInputs().visits[0].getId()
-                self.inputMapper.mask_warp_bbox(bbox, visit, mask, statsCtrl.getAndMask())
+                # A visit that is masked completely is not an input.
+                if coaddExposure.getInfo().getCoaddInputs().visits.find(visit) is not None:
+                    self.inputMapper.mask_warp_bbox(bbox, visit, mask, statsCtrl.getAndMask())
 
         with self.timer("stack"):
             coaddSubregion = afwMath.statisticsStack(
@@ -1081,7 +1094,9 @@ class AssembleCoaddTask(CoaddBaseTask, pipeBase.PipelineTask):
 
             if self.config.doInputMap:
                 visit = exposure.getInfo().getCoaddInputs().visits[0].getId()
-                self.inputMapper.mask_warp_bbox(bbox, visit, mask, statsCtrl.getAndMask())
+                # A visit that is masked completely is not an input.
+                if coaddExposure.getInfo().getCoaddInputs().visits.find(visit) is not None:
+                    self.inputMapper.mask_warp_bbox(bbox, visit, mask, statsCtrl.getAndMask())
 
         stacker.fill_stacked_masked_image(coaddExposure.maskedImage)
 
@@ -1694,6 +1709,13 @@ class CompareWarpAssembleCoaddTask(AssembleCoaddTask):
             supplementaryData.imageScalerList = reorderAndPadList(
                 supplementaryData.imageScalerList, psfMatchedDataIds, dataIds
             )
+
+        # The template can also lack a PSF-matched warp that exists but has no
+        # good pixels, and the direct warp is masked in the same way.
+        psfMatchedWarpRefList = [
+            ref if templateRef is not None else None
+            for ref, templateRef in zip(psfMatchedWarpRefList, supplementaryData.warpRefList, strict=True)
+        ]
 
         # Use PSF-Matched Warps (and corresponding scalers) and coadd to find
         # artifacts.

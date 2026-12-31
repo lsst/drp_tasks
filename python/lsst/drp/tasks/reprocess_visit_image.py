@@ -669,13 +669,18 @@ class ReprocessVisitImageTask(pipeBase.PipelineTask):
             Id of detector for this exposure, to get the correct sources from
             calib_sources for cross-matching.
         """
-        # NOTE: we don't remove the sky sources here, but they should be very
-        # far from any actual source, and so should not match with anything.
         use = calib_sources["detector"] == detector
-        with smatch.Matcher(sources["coord_ra"], sources["coord_dec"]) as matcher:
+        # The parent of a blend can have the same position as one of its
+        # children, so only primary sources may be matched. This removes the
+        # sky sources as well.
+        primary = np.flatnonzero(sources["detect_isPrimary"])
+        # The catalogs have coordinates in radians, but smatch needs degrees.
+        with smatch.Matcher(
+            np.rad2deg(sources["coord_ra"][primary]), np.rad2deg(sources["coord_dec"][primary])
+        ) as matcher:
             _, i1, i2, _ = matcher.query_knn(
-                calib_sources[use]["coord_ra"],
-                calib_sources[use]["coord_dec"],
+                np.rad2deg(calib_sources[use]["coord_ra"]),
+                np.rad2deg(calib_sources[use]["coord_dec"]),
                 1,
                 self.config.calib_match_radius / 3600.0,
                 return_indices=True,
@@ -684,7 +689,7 @@ class ReprocessVisitImageTask(pipeBase.PipelineTask):
         for field in self.psf_fields:
             # NOTE: Have to fill a full-sized array first, then set with it.
             result = np.zeros(len(sources), dtype=bool)
-            result[i1] = calib_sources[use][i2][field]
+            result[primary[i1]] = calib_sources[use][i2][field]
             sources[field] = result
 
     def _apply_photo_calib(self, exposure, sources_footprints, photo_calib):
@@ -705,7 +710,10 @@ class ReprocessVisitImageTask(pipeBase.PipelineTask):
         """
         calibrated_sources_footprints = photo_calib.calibrateCatalog(sources_footprints)
         exposure.maskedImage = photo_calib.calibrateImage(exposure.maskedImage)
-        identity = afwImage.PhotoCalib(1.0, photo_calib.getCalibrationErr(), bbox=exposure.getBBox())
+        # The mean is now 1, so the error of the new PhotoCalib is the relative
+        # error of the one that was applied.
+        relative_error = photo_calib.getCalibrationErr() / photo_calib.getCalibrationMean()
+        identity = afwImage.PhotoCalib(1.0, relative_error, bbox=exposure.getBBox())
         exposure.setPhotoCalib(identity)
         exposure.metadata["BUNIT"] = "nJy"
         return calibrated_sources_footprints

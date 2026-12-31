@@ -599,6 +599,10 @@ class AssembleCellCoaddTask(PipelineTask):
         # we later see data that does pass the per-detector cuts.
         is_fallback_gc = GridContainer[bool](warp_stacker_gc.shape)
 
+        # Pixels that are left out of at least one of the inputs of a cell, for
+        # any reason. The PSF of the cell is inexact there.
+        incomplete_gc = GridContainer[np.ndarray](warp_stacker_gc.shape)
+
         # We accumulate the information to pass to the Healsparse input-map
         # accumulator instead of calling it directly, so we can do that only
         # after we've accumulated all warps and hence know which cells will
@@ -646,6 +650,9 @@ class AssembleCellCoaddTask(PipelineTask):
                 compute_n_image=False,
             )
             is_fallback_gc[cellInfo.index] = True
+            incomplete_gc[cellInfo.index] = np.zeros(
+                (cellInfo.outer_bbox.getHeight(), cellInfo.outer_bbox.getWidth()), dtype=bool
+            )
             input_map_data_gc[cellInfo.index] = []
 
         # visit_summary do not have (tract, patch, band, skymap) dimensions.
@@ -863,6 +870,7 @@ class AssembleCellCoaddTask(PipelineTask):
                     ap_corr_stacker_gc[cellInfo.index].reset()
                     observation_identifiers_gc[cellInfo.index].clear()
                     input_map_data_gc[cellInfo.index].clear()
+                    incomplete_gc[cellInfo.index][:, :] = False
                     is_fallback_gc[cellInfo.index] = False
 
                 overlaps_center = detector_map[geom.Point2I(bbox.getCenter())] == ccd_row["ccd"]
@@ -890,6 +898,7 @@ class AssembleCellCoaddTask(PipelineTask):
                     nodata_or_mask = (single_detector_mask_array) * afwImage.Mask.getPlaneBitMask("NO_DATA")
                     mi.mask[bbox].array |= nodata_or_mask
                 warp_stacker_gc[cellInfo.index].add_masked_image(mi, weight=weight)
+                incomplete_gc[cellInfo.index] |= (mi.mask.array & rejected) != 0
 
                 if masked_fraction_image:
                     mi = afwImage.ImageF(masked_fraction_image[bbox], deep=True)
@@ -1042,7 +1051,7 @@ class AssembleCellCoaddTask(PipelineTask):
                     varArray[:] = np.where(varArray > 0, varArray, np.inf)
 
             afwImage.Mask.addMaskPlane("INEXACT_PSF")
-            inexact_psf_cuts = cell_masked_image.mask.array & rejected > 0
+            inexact_psf_cuts = incomplete_gc[cellInfo.index] | (cell_masked_image.mask.array & rejected > 0)
             inexact_psf_bit = cell_masked_image.mask.getPlaneBitMask("INEXACT_PSF")
             cell_masked_image.mask.array[inexact_psf_cuts] |= inexact_psf_bit
             # Mirror the INEXACT_PSF flags onto the noise realizations so that

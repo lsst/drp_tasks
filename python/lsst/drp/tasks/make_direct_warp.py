@@ -379,6 +379,7 @@ class MakeDirectWarpConfig(
         self.warper.warpingKernelName = "lanczos3"
         self.warper.cacheSize = 0
         self.maskedFractionWarper.warpingKernelName = "bilinear"
+        self.maskedFractionWarper.cacheSize = 0
 
 
 class MakeDirectWarpTask(PipelineTask):
@@ -474,7 +475,7 @@ class MakeDirectWarpTask(PipelineTask):
         filtered_inputs : `dict` [ `int`, `WarpDetectorInputs` ]
             Like ``inputs``, with rejected detectors dropped.
         """
-        data_id_list, bbox_list, wcs_list = [], [], []
+        detector_ids, data_id_list, bbox_list, wcs_list = [], [], [], []
         for detector_id, detector_inputs in inputs.items():
             row = visit_summary.find(detector_id)
             if row is None:
@@ -483,6 +484,7 @@ class MakeDirectWarpTask(PipelineTask):
                     detector_id,
                 )
                 continue
+            detector_ids.append(detector_id)
             data_id_list.append(detector_inputs.data_id)
             bbox_list.append(row.getBBox())
             wcs_list.append(row.getWcs())
@@ -497,9 +499,9 @@ class MakeDirectWarpTask(PipelineTask):
             coordList=coordList,
             dataIds=data_id_list,
         )
-        detector_ids = list(inputs.keys())
-        good_detector_ids = [detector_ids[i] for i in good_indices]
-        return {detector_id: inputs[detector_id] for detector_id in good_detector_ids}
+        # The indices refer to the lists made above, which leave out detectors
+        # that have no row in the visit summary.
+        return {detector_ids[i]: inputs[detector_ids[i]] for i in good_indices}
 
     def run(self, inputs: Mapping[int, WarpDetectorInputs], sky_info, visit_summary) -> Struct:
         """Create a Warp dataset from inputs.

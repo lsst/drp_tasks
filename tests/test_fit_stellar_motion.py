@@ -46,18 +46,31 @@ class FitStellarMotionTestCase(unittest.TestCase):
             visit: self._makeVisitSummaryTableHandle(time) for visit, time in zip(visits, times)
         }
 
+        self.visits = visits
+        self.timeDeltas = timeDeltas
+        self.task = FitStellarMotionTask()
+        self._setStars(150, 2)
+
+    def _setStars(self, ra, dec, positionError=1e-6):
+        """Make all the inputs for a group of stars.
+
+        Parameters
+        ----------
+        ra, dec : `float`
+            Corner of the area with the stars, in degrees.
+        positionError : `float`, optional
+            Error of the positions in the visits, in degrees.
+        """
         nObjects = 10
-        self.ras = np.linspace(150, 151, nObjects)
-        self.decs = np.linspace(2, 3, nObjects)
+        self.ras = np.linspace(ra, ra + 1, nObjects)
+        self.decs = np.linspace(dec, dec + 1, nObjects)
         self.pmRAs = np.linspace(-5, 5, nObjects)
         self.pmDecs = np.linspace(-5, -3, nObjects)
         self.parallaxes = np.zeros(nObjects)
 
         self.starCatalogHandle, self.visitCatalogHandles, self.starSources = self._makeCatalogs(
-            visits, nObjects, timeDeltas
+            self.visits, nObjects, self.timeDeltas, positionError
         )
-
-        self.task = FitStellarMotionTask()
 
         self.visitStars, self.visitInfo = self.task._load_sources(
             self.starSources, self.visitSummaryHandles, self.visitCatalogHandles
@@ -90,7 +103,7 @@ class FitStellarMotionTestCase(unittest.TestCase):
         handle = InMemoryDatasetHandle(visitSummaryTable)
         return handle
 
-    def _makeCatalogs(self, visits, nObjects, timeDeltas):
+    def _makeCatalogs(self, visits, nObjects, timeDeltas, positionError):
         """Make catalogs to match the isolated_star, isolated_star_association,
         and source catalogs."""
         nVisits = len(visits)
@@ -120,9 +133,9 @@ class FitStellarMotionTestCase(unittest.TestCase):
                 "sourceId": visitSourceIds,
                 "ra": visitCoords.ra.degree,
                 "dec": visitCoords.dec.degree,
-                "raErr": np.ones(nObjects) * 1e-6,
-                "decErr": np.ones(nObjects) * 1e-6,
-                "ra_dec_Cov": np.ones(nObjects) * 1e-14,
+                "raErr": np.ones(nObjects) * positionError,
+                "decErr": np.ones(nObjects) * positionError,
+                "ra_dec_Cov": np.ones(nObjects) * 0.01 * positionError**2,
             }
             catalog = astropy.table.Table(catalog)
             visitCatalogHandles[visit] = InMemoryDatasetHandle(
@@ -208,6 +221,77 @@ class FitStellarMotionTestCase(unittest.TestCase):
 
         npt.assert_allclose(predictedRADec["ra"], self.visitStars["ra"])
         npt.assert_allclose(predictedRADec["dec"], self.visitStars["dec"])
+
+    def _checkReferenceCovariance(self, dec):
+        """Check that the fit returns the covariance of the reference catalog
+        if the visits have so large errors that they add nothing.
+
+        Parameters
+        ----------
+        dec : `float`
+            Declination of the stars, in degrees.
+        """
+        # The position errors of the output are in degrees, like those of
+        # all other catalogs, and those of the reference catalog in mas.
+        self._setStars(150, dec, positionError=1e-2)
+        covariance = np.diag([1.0, 1.0, 0.1, 0.1, 0.1])
+        covariance[0, 1] = covariance[1, 0] = 0.2
+        covariance[0, 2] = covariance[2, 0] = 0.1
+        covariance[1, 4] = covariance[4, 1] = 0.1
+        covariance[2, 3] = covariance[3, 2] = 0.02
+        self.refCat["covariance"] = np.tile(covariance, (len(self.refCat), 1, 1))
+        outCat, _ = self.task._fit_objects(
+            self.visitStars,
+            self.starCatalogHandle,
+            self.starSources,
+            self.visitInfo,
+            self.time0,
+            refCatalog=self.refCat,
+        )
+        names = ["ra", "dec", "raPM", "decPM", "parallax"]
+        masToDegrees = (1 * u.mas).to_value(u.degree)
+        units = [masToDegrees, masToDegrees, 1, 1, 1]
+        for i in range(5):
+            with self.subTest(name=names[i]):
+                npt.assert_allclose(outCat[f"{names[i]}Err"], covariance[i, i] ** 0.5 * units[i], rtol=5e-3)
+            for j in range(i):
+                with self.subTest(name=(names[j], names[i])):
+                    unit = units[i] * units[j]
+                    npt.assert_allclose(
+                        outCat[f"{names[j]}_{names[i]}_Cov"] / unit, covariance[i, j], rtol=5e-3, atol=1e-3
+                    )
+
+    def test_errors_from_reference(self):
+        """Test the errors and covariances of the output, and their units."""
+        self._checkReferenceCovariance(dec=2)
+
+    def test_errors_from_reference_far_south(self):
+        """Test that the RA errors contain the factor cos(dec) once."""
+        self._checkReferenceCovariance(dec=-70)
+
+    def test_connections_without_reference(self):
+        """Test that the reference catalog is not an input if it is not used,
+        so that the task can run without it.
+        """
+        config = FitStellarMotionTask.ConfigClass()
+        config.includeReferenceCatalog = False
+        connections = config.connections.ConnectionsClass(config=config)
+        self.assertEqual(connections.prerequisiteInputs, set())
+        self.assertNotIn("skymap", connections.inputs)
+
+    def test_ra_range(self):
+        """Test that RA runs from 0 to 360 degrees."""
+        self._setStars(200, 2)
+        outCat, predictedRADec = self.task._fit_objects(
+            self.visitStars,
+            self.starCatalogHandle,
+            self.starSources,
+            self.visitInfo,
+            self.time0,
+            refCatalog=self.refCat,
+        )
+        npt.assert_allclose(outCat["ra"], self.ras)
+        npt.assert_allclose(predictedRADec["ra"], self.visitStars["ra"])
 
 
 if __name__ == "__main__":
