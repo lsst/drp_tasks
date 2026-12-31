@@ -320,6 +320,17 @@ class ReprocessVisitImageTaskTests(lsst.utils.tests.TestCase):
                 for field in task.psf_fields:
                     self.assertEqual(list(sources[field]), [matched])
 
+    def test_apply_photo_calib_error(self):
+        """Calibrating the pixels must keep the relative error of the
+        calibration.
+        """
+        mean, relative_error = 0.5, 0.003
+        task = ReprocessVisitImageTask(config=self.config)
+        photo_calib = lsst.afw.image.PhotoCalib(mean, relative_error * mean)
+        task._apply_photo_calib(self.exposure, self.truth_cat, photo_calib)
+        self.assertEqual(self.exposure.photoCalib.getCalibrationMean(), 1.0)
+        self.assertFloatsAlmostEqual(self.exposure.photoCalib.getCalibrationErr(), relative_error, rtol=1e-6)
+
     def test_update_masks(self):
 
         config = self.config

@@ -710,7 +710,10 @@ class ReprocessVisitImageTask(pipeBase.PipelineTask):
         """
         calibrated_sources_footprints = photo_calib.calibrateCatalog(sources_footprints)
         exposure.maskedImage = photo_calib.calibrateImage(exposure.maskedImage)
-        identity = afwImage.PhotoCalib(1.0, photo_calib.getCalibrationErr(), bbox=exposure.getBBox())
+        # The mean is now 1, so the error of the new PhotoCalib is the relative
+        # error of the one that was applied.
+        relative_error = photo_calib.getCalibrationErr() / photo_calib.getCalibrationMean()
+        identity = afwImage.PhotoCalib(1.0, relative_error, bbox=exposure.getBBox())
         exposure.setPhotoCalib(identity)
         exposure.metadata["BUNIT"] = "nJy"
         return calibrated_sources_footprints
