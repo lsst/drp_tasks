@@ -79,14 +79,16 @@ def calculate_apparent_motion(catalog, refEpoch):
     catalog : `astropy.table.Table`
         Table containing position, proper motion, parallax, and epoch for each
         source, labeled by columns 'ra', 'dec', 'pmRA', 'pmDec', 'parallax',
-        and 'MJD'.
+        and 'MJD'. The proper motion in RA includes the factor cos(dec), as
+        ``raPM`` of `~lsst.drp.tasks.fit_stellar_motion.FitStellarMotionTask`
+        does.
     refEpoch : `astropy.time.Time`
         Epoch of the reference position.
 
     Returns
     -------
     apparentMotionRA : `np.ndarray` [`astropy.units.Quantity`]
-        RA shift in degrees.
+        Shift of the RA coordinate in degrees, without the factor cos(dec).
     apparentMotionDec : `np.ndarray` [`astropy.units.Quantity`]
         Dec shift in degrees.
     """
@@ -112,7 +114,8 @@ def calculate_apparent_motion(catalog, refEpoch):
 
     # These equations for parallax come from Equations 5.2 in Van de Kamp's
     # book Stellar Paths. They differ from the parallax calculated in gbdes by
-    # ~0.01 mas, which is acceptable for QA and plotting purposes.
+    # ~0.01 mas, which is acceptable for QA and plotting purposes. The factor
+    # for RA is a displacement on the sky, which includes cos(dec).
     parallaxFactorRA = np.cos(wcsfit.EclipticInclination) * np.cos(ra_rad) * np.sin(sunLongitudes) - np.sin(
         ra_rad
     ) * np.cos(sunLongitudes)
@@ -124,7 +127,7 @@ def calculate_apparent_motion(catalog, refEpoch):
     parallaxCorrectionRA = parallaxDegrees * parallaxFactorRA
     parallaxCorrectionDec = parallaxDegrees * parallaxFactorDec
 
-    apparentMotionRA = properMotionRA + parallaxCorrectionRA
+    apparentMotionRA = (properMotionRA + parallaxCorrectionRA) / np.cos(dec_rad)
     apparentMotionDec = properMotionDec + parallaxCorrectionDec
 
     return apparentMotionRA, apparentMotionDec

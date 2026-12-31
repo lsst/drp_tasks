@@ -1228,9 +1228,10 @@ class TestApparentMotion(lsst.utils.tests.TestCase):
         np.random.seed(12345)
 
         self.ras = (np.random.rand(10) + 150.0) * u.degree
-        self.decs = (np.random.rand(10) + 2.5) * u.degree
+        # Far from the equator the RA shifts depend on cos(dec).
+        self.decs = (np.random.rand(10) - 60.0) * u.degree
 
-        self.pmRAs = (np.random.random(10) * 10) * u.mas / u.yr
+        self.pmRACosDecs = (np.random.random(10) * 10) * u.mas / u.yr
         self.pmDecs = (np.random.random(10) * 10) * u.mas / u.yr
 
         self.parallaxes = (abs(np.random.random(10) * 5)) * u.mas
@@ -1250,7 +1251,7 @@ class TestApparentMotion(lsst.utils.tests.TestCase):
             {
                 "ra": self.ras,
                 "dec": self.decs,
-                "pmRA": self.pmRAs,
+                "pmRA": self.pmRACosDecs,
                 "pmDec": self.pmDecs,
                 "parallax": parallaxes,
                 "MJD": self.mjds,
@@ -1258,11 +1259,10 @@ class TestApparentMotion(lsst.utils.tests.TestCase):
         )
         raCorrection, decCorrection = calculate_apparent_motion(data, self.refEpoch)
 
-        pmRACosDec = self.pmRAs * np.cos(self.decs)
         coords = SkyCoord(
             ra=self.ras,
             dec=self.decs,
-            pm_ra_cosdec=pmRACosDec,
+            pm_ra_cosdec=self.pmRACosDecs,
             pm_dec=self.pmDecs,
             obstime=self.refEpoch,
         )
@@ -1326,9 +1326,11 @@ class TestApparentMotion(lsst.utils.tests.TestCase):
         astropyDDec = newCoords.dec.degree - refNewCoords.dec.degree
 
         # The parallax values are on the scale of 1-3 mas, and the difference
-        # between the two calculation methods is ~0.05 mas.
+        # between the two calculation methods is ~0.05 mas. Most of it comes
+        # from the distance of the Earth from the Sun, which the function
+        # takes to be constant.
         self.assertFloatsAlmostEqual(astropyDRA, raCorrection.value, rtol=2e-2)
-        self.assertFloatsAlmostEqual(astropyDDec, decCorrection.value, rtol=2e-2)
+        self.assertFloatsAlmostEqual(astropyDDec, decCorrection.value, rtol=3e-2)
 
 
 def setup_module(module):
